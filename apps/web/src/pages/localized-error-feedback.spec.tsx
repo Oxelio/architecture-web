@@ -22,11 +22,13 @@ import {
 import i18n, { changeLanguage, type Language } from "#app/i18n";
 import { AdminDelegatedClients } from "#components/AdminDelegatedClients";
 import { AdminSecurityCenter } from "#components/AdminSecurityCenter";
+import { ConnectedApplications } from "#components/ConnectedApplications";
 import { SecurityCenter } from "#components/SecurityCenter";
 import type { AdminUser } from "#services/api";
 
 import { AdminPage } from "./AdminPage";
 import { CancelDeletionPage } from "./CancelDeletionPage";
+import { OAuthConsentPage } from "./OAuthConsentPage";
 import { ProfilePage } from "./ProfilePage";
 import { RecoveryPage } from "./RecoveryPage";
 import { SignInPage } from "./SignInPage";
@@ -113,6 +115,16 @@ async function render(page: ReactElement, path = "/") {
             <Routes>
               <Route path="/profile" element={<p>Profile destination</p>} />
               <Route path="/signin" element={<p>Sign-in destination</p>} />
+              <Route
+                path="/oauth/consent/:uid"
+                element={
+                  path.startsWith("/oauth/consent/") ? (
+                    page
+                  ) : (
+                    <p>Consent destination</p>
+                  )
+                }
+              />
               <Route path="*" element={page} />
             </Routes>
           </MemoryRouter>
@@ -164,6 +176,131 @@ async function clickButton(label: string) {
   }
   await act(() => button.click());
 }
+
+describe("delegated authorization pages", () => {
+  const uid = "1234567890abcdef";
+  const path = `/oauth/consent/${uid}`;
+  const prompt = {
+    phase: "consent",
+    accountLabel: "member@example.invalid",
+    applicationName: "Calendar application",
+    resourceUri: "https://resource.example.test/calendar",
+    required: [{ code: "read", description: "Read calendar" }],
+    optional: [{ code: "write", description: "Edit calendar" }],
+  };
+
+  it.each([
+    ["Allow access", { selected: ["read"] }],
+    ["Deny access", { deny: true }],
+    ["Cancel", { cancel: true }],
+  ])(
+    "submits the explicit decision from %s and explains a stale interaction",
+    async (button, decision) => {
+      fetchApi.mockResolvedValueOnce(Response.json(prompt));
+      await render(<OAuthConsentPage />, path);
+      await vi.waitFor(() =>
+        expect(container.textContent).toContain("Required permissions"),
+      );
+      expect(container.textContent).toContain(prompt.accountLabel);
+      expect(container.textContent).toContain(prompt.applicationName);
+      expect(container.textContent).toContain(prompt.resourceUri);
+      expect(element<HTMLInputElement>('input[type="checkbox"]').checked).toBe(
+        false,
+      );
+      fetchApi.mockResolvedValueOnce(
+        Response.json({ error: "access_denied" }, { status: 403 }),
+      );
+      await clickButton(button);
+      await vi.waitFor(() =>
+        expect(container.textContent).toContain("This request has expired"),
+      );
+      expect(fetchApi).toHaveBeenLastCalledWith(
+        `${path}/decision`,
+        expect.objectContaining({
+          credentials: "same-origin",
+          redirect: "error",
+          method: "POST",
+          body: JSON.stringify(decision),
+        }),
+      );
+      await changeLocale("fr");
+      expect(container.textContent).toContain("Cette demande est expirée");
+    },
+  );
+
+  it("includes explicitly selected optional permissions and leaves technical failures retryable", async () => {
+    fetchApi.mockResolvedValueOnce(Response.json(prompt));
+    await render(<OAuthConsentPage />, path);
+    await vi.waitFor(() =>
+      expect(container.textContent).toContain("Optional permissions"),
+    );
+    await click('input[type="checkbox"]');
+    fetchApi.mockResolvedValueOnce(
+      Response.json({ error: "server_error" }, { status: 503 }),
+    );
+    await clickButton("Allow access");
+    await vi.waitFor(() =>
+      expect(container.textContent).toContain(
+        "Could not process the authorization",
+      ),
+    );
+    expect(fetchApi).toHaveBeenLastCalledWith(
+      `${path}/decision`,
+      expect.objectContaining({
+        body: JSON.stringify({ selected: ["read", "write"] }),
+      }),
+    );
+  });
+
+  it("requires confirmation before withdrawing permissions or revoking a connected application", async () => {
+    const grant = {
+      id: "account-owned-grant",
+      applicationName: "Calendar application",
+      resourceId: "calendar",
+      authorizedAt: "2026-01-01T00:00:00Z",
+      permissions: [
+        { code: "read", description: "Read calendar", required: true },
+        { code: "write", description: "Edit calendar", required: false },
+      ],
+    };
+    fetchApi.mockResolvedValueOnce(Response.json({ data: [grant] }));
+    await render(<ConnectedApplications userId={user.userId} />);
+    await vi.waitFor(() =>
+      expect(container.textContent).toContain(grant.applicationName),
+    );
+    expect(container.textContent).not.toContain("Withdraw Read calendar");
+    await clickButton("Withdraw Edit calendar");
+    await clickButton("Cancel");
+    expect(fetchApi).toHaveBeenCalledTimes(1);
+    await clickButton("Withdraw Edit calendar");
+    fetchApi.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    fetchApi.mockResolvedValueOnce(
+      Response.json({
+        data: [{ ...grant, permissions: grant.permissions.slice(0, 1) }],
+      }),
+    );
+    await clickButton("Confirm");
+    await vi.waitFor(() =>
+      expect(container.textContent).toContain("Access updated."),
+    );
+    expect(fetchApi.mock.calls[1]?.[0]).toMatch(
+      /\/connected-applications\/account-owned-grant\/permissions\/write$/u,
+    );
+    await clickButton("Revoke access for Calendar application");
+    expect(container.textContent).toContain(
+      "The application will need a new authorization.",
+    );
+    await clickButton("Cancel");
+    await clickButton("Revoke all access");
+    fetchApi.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    fetchApi.mockResolvedValueOnce(Response.json({ data: [] }));
+    await clickButton("Confirm");
+    await vi.waitFor(() =>
+      expect(container.textContent).toContain("No connected applications."),
+    );
+    expect(fetchApi.mock.calls[3]?.[0]).toMatch(/\/connected-applications$/u);
+  });
+});
 
 async function expectFeedback(selector: string, message: string) {
   await vi.waitFor(async () => {
@@ -447,6 +584,30 @@ describe("sign-in feedback", () => {
     fetchApi.mockResolvedValueOnce(new Response(null, { status: 204 }));
     await click("button");
     expect(container.textContent).toContain("Profile destination");
+  });
+
+  it("continues to the original local consent page only after MFA succeeds", async () => {
+    fetchApi.mockResolvedValueOnce(
+      Response.json({
+        data: {
+          mfaRequired: true,
+          challengeId: "mfa-test-challenge",
+          expiresAt: "",
+        },
+      }),
+    );
+    await render(
+      <SignInPage />,
+      "/?continue=%2Foauth%2Fconsent%2F1234567890abcdef",
+    );
+    await enter('input[name="loginValue"]', "member@example.invalid");
+    await enter('input[name="password"]', loginPassword);
+    await submit();
+    expect(container.textContent).not.toContain("Consent destination");
+    await enter('input[autocomplete="one-time-code"]', "123456");
+    fetchApi.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await click("button");
+    expect(container.textContent).toContain("Consent destination");
   });
 });
 

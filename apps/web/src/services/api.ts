@@ -231,6 +231,32 @@ export type DelegatedClientCommand =
 
 const delegatedClientsPath = "/iam/admin/delegated-clients";
 
+export interface ConnectedApplication {
+  id: string;
+  applicationName: string;
+  resourceId: string;
+  authorizedAt: string;
+  permissions: { code: string; description: string; required: boolean }[];
+}
+
+const connectedApplicationsPath = "/iam/me/connected-applications";
+
+export function getConnectedApplications() {
+  return request<ConnectedApplication[]>(connectedApplicationsPath, {
+    method: "GET",
+  });
+}
+
+export function revokeConnectedApplication(grantId?: string) {
+  const target = grantId ? `/${encodeURIComponent(grantId)}` : "";
+  return requestVoid(connectedApplicationsPath + target, { method: "DELETE" });
+}
+
+export function withdrawConnectedPermission(grantId: string, code: string) {
+  const path = `${connectedApplicationsPath}/${encodeURIComponent(grantId)}/permissions/${encodeURIComponent(code)}`;
+  return requestVoid(path, { method: "DELETE" });
+}
+
 export function getDelegatedClients() {
   return request<{
     clients: DelegatedClient[];

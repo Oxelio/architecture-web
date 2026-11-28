@@ -9,6 +9,7 @@ import { once } from "node:events";
 import { request as httpRequest } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 
+import type { SecurityEventRecorder } from "@architecture/iam/application";
 import {
   ClientApplication,
   type ProtectedResource,
@@ -17,6 +18,8 @@ import {
 } from "@architecture/iam/domain";
 import {
   type IamDatabase,
+  KyselyAccountDeletionAdapter,
+  KyselyAccountExportAdapter,
   KyselyDelegatedAuthorizationAdapter,
 } from "@architecture/iam-persistence-kysely";
 import { RedisSessionAdapter } from "@architecture/iam-session-redis";
@@ -29,7 +32,7 @@ import { Redis } from "ioredis";
 import { Kysely, PostgresDialect, sql } from "kysely";
 import { Migrator } from "kysely/migration";
 import { Pool } from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import { authPlugin } from "#app/auth";
@@ -70,6 +73,7 @@ describe.skipIf(!databaseUrl || !redisUrl)(
     const hosts: FastifyInstance[] = [];
     const peers: ChildProcess[] = [];
     let peerInputs: { database: string; redis: string };
+    const record = vi.fn<SecurityEventRecorder["record"]>();
     const keys: OAuthOptions = {
       issuer,
       cookieKeys: [randomBytes(32).toString("base64url")],
@@ -90,7 +94,9 @@ describe.skipIf(!databaseUrl || !redisUrl)(
     };
 
     async function start(options: OAuthOptions) {
-      const oauth = createOAuthProvider(options, store, sessions, [resource]);
+      const oauth = createOAuthProvider(options, store, sessions, [resource], {
+        record,
+      });
       const app = fastify({ logger: false });
       hosts.push(app);
       await app.register(authPlugin, {
@@ -102,7 +108,7 @@ describe.skipIf(!databaseUrl || !redisUrl)(
         },
         sessionCookieName: "sid",
       });
-      await app.register(buildOAuthRoutes(oauth));
+      await app.register(buildOAuthRoutes(oauth, { record }));
       const address = await app.listen({ port: 0, host: "127.0.0.1" });
       return { oauth, address };
     }
@@ -257,6 +263,7 @@ describe.skipIf(!databaseUrl || !redisUrl)(
 
     function browser(sid?: string) {
       const cookies = new Map<string, string>();
+      const scopedCookies = new Map<string, Map<string, string>>();
       if (sid) {
         cookies.set("sid", sid);
       }
@@ -264,13 +271,25 @@ describe.skipIf(!databaseUrl || !redisUrl)(
         cookies,
         async request(location: string, body?: object, origin = issuer) {
           const url = new URL(location, issuer);
+          if (/^\/oauth\/consent\/[A-Za-z0-9_-]+$/u.test(url.pathname)) {
+            url.pathname += "/decision";
+          }
+          const cookiePairs = [...cookies];
+          for (const [path, values] of scopedCookies) {
+            if (
+              url.pathname === path ||
+              url.pathname.startsWith(path.endsWith("/") ? path : path + "/")
+            ) {
+              cookiePairs.push(...values);
+            }
+          }
           const response = await fetch(
             runtime.address + url.pathname + url.search,
             {
               redirect: "manual",
               method: body ? "POST" : "GET",
               headers: {
-                cookie: [...cookies]
+                cookie: cookiePairs
                   .map(([key, value]) => `${key}=${value}`)
                   .join("; "),
                 ...(body ? { "content-type": "application/json", origin } : {}),
@@ -279,12 +298,26 @@ describe.skipIf(!databaseUrl || !redisUrl)(
             },
           );
           for (const raw of response.headers.getSetCookie()) {
-            const pair = raw.split(";")[0];
+            const [pair, ...attributes] = raw.split(";");
             if (!pair) {
               continue;
             }
             const index = pair.indexOf("=");
-            cookies.set(pair.slice(0, index), pair.slice(index + 1));
+            const path =
+              attributes
+                .find((attribute) =>
+                  attribute.trim().toLowerCase().startsWith("path="),
+                )
+                ?.trim()
+                .slice(5) ?? url.pathname.replace(/\/[^/]*$/u, "");
+            const scoped = scopedCookies.get(path) ?? new Map<string, string>();
+            const value = pair.slice(index + 1);
+            if (value) {
+              scoped.set(pair.slice(0, index), value);
+            } else {
+              scoped.delete(pair.slice(0, index));
+            }
+            scopedCookies.set(path, scoped);
           }
           return response;
         },
@@ -293,6 +326,12 @@ describe.skipIf(!databaseUrl || !redisUrl)(
 
     const location = (response: Response) =>
       response.headers.get("location") ?? "";
+    async function continuation(response: Response) {
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as { location: string };
+      expect(typeof body.location).toBe("string");
+      return body.location;
+    }
     function authorization(clientId: string) {
       return (
         "/auth?" +
@@ -314,8 +353,7 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       expect(first.status).toBe(303);
       expect(location(first)).toMatch(/^\/oauth\/consent\//u);
       const login = await user.request(location(first), { confirm: true });
-      expect(login.status).toBe(303);
-      const resume = await user.request(location(login));
+      const resume = await user.request(await continuation(login));
       expect(resume.status).toBe(303);
       expect(location(resume)).toMatch(/^\/oauth\/consent\//u);
       return location(resume);
@@ -327,8 +365,7 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       selected = ["read", "write"],
     ) {
       const accepted = await user.request(path, { selected });
-      expect(accepted.status).toBe(303);
-      const resume = await user.request(location(accepted));
+      const resume = await user.request(await continuation(accepted));
       expect(resume.status).toBe(303);
       const url = new URL(location(resume));
       expect(url.searchParams.get("state")).toBe("test-state");
@@ -403,7 +440,7 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       ).toBe(400);
       const initial = await user.request(authorization(client.state.publicId));
       const loginPath = location(initial);
-      expect(location(await user.request(loginPath))).toMatch(
+      expect(await continuation(await user.request(loginPath))).toMatch(
         /^\/signin\?continue=/u,
       );
       user.cookies.set("sid", sid.value);
@@ -424,8 +461,10 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       const separateLogin = await separateBrowser.request(location(separate), {
         confirm: true,
       });
-      expect((await user.request(location(separateLogin))).status).toBe(403);
-      const resumed = await user.request(location(login));
+      expect(
+        (await user.request(await continuation(separateLogin))).status,
+      ).toBe(403);
+      const resumed = await user.request(await continuation(login));
       expect(resumed.status).toBe(303);
       const consentPath = location(resumed);
       const consent = await user.request(consentPath);
@@ -479,12 +518,14 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       const { sid, client } = await fixture();
       const user = browser(sid.value);
       const path = await prompt(client.state.publicId, user);
+      record.mockClear();
       await sql`insert into oauth_test_faults values ('Grant')`.execute(db);
       try {
         const failed = await user.request(path, { selected: ["read"] });
         expect(failed.status).toBe(503);
         expect(location(failed)).toBe("");
         expect(failed.headers.getSetCookie()).toEqual([]);
+        expect(record).not.toHaveBeenCalled();
       } finally {
         await sql`delete from oauth_test_faults`.execute(db);
       }
@@ -496,6 +537,7 @@ describe.skipIf(!databaseUrl || !redisUrl)(
         const failed = await exchange(client.state.publicId, code);
         expect(failed.status).toBe(503);
         expect(await failed.json()).toEqual({ error: "server_error" });
+        expect(record).not.toHaveBeenCalled();
       } finally {
         await sql`delete from oauth_test_faults`.execute(db);
       }
@@ -682,7 +724,7 @@ describe.skipIf(!databaseUrl || !redisUrl)(
         writer.revokeAccountGrants(accountId),
       );
       const stale = await user.request(page, { selected: ["read"] });
-      const denied = await user.request(location(stale));
+      const denied = await user.request(await continuation(stale));
       expect(new URL(location(denied)).searchParams.get("error")).toBe(
         "access_denied",
       );
@@ -722,6 +764,177 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       expect(
         (await user.request(interaction, { selected: ["read"] })).status,
       ).toBe(403);
+    });
+
+    it("preserves existing access on denial and cancellation, and holds the prompt to its original account", async () => {
+      const { accountId, sid, client } = await fixture();
+      const other = await fixture();
+      const user = browser(sid.value);
+      const publicId = client.state.publicId;
+      const code = await approve(user, await prompt(publicId, user), ["read"]);
+      const issued = await tokens(await exchange(publicId, code));
+      record.mockClear();
+      for (const decision of [{ deny: true }, { cancel: true }]) {
+        const page = await prompt(publicId, user);
+        user.cookies.set("sid", other.sid.value);
+        expect((await user.request(page)).status).toBe(403);
+        expect(
+          (await user.request(page, { selected: ["read", "write"] })).status,
+        ).toBe(403);
+        user.cookies.set("sid", sid.value);
+        const denied = await user.request(
+          await continuation(await user.request(page, decision)),
+        );
+        expect(new URL(location(denied)).searchParams.get("error")).toBe(
+          "access_denied",
+        );
+        expect(
+          await admit(runtime.oauth, issued.access_token, "read"),
+        ).toBeDefined();
+        const grant = await store.read((reader) =>
+          reader.activeGrant({
+            accountId,
+            clientId: client.state.id,
+            resourceId: resource.id,
+          }),
+        );
+        expect(grant?.state.permissions.map(({ code }) => code)).toEqual([
+          "read",
+        ]);
+      }
+      for (const reason of ["consent_denied", "consent_cancelled"]) {
+        expect(record).toHaveBeenCalledWith(
+          "iam.delegated-authorization-denied",
+          "denied",
+          expect.objectContaining({ actorId: accountId, subjectId: accountId }),
+          { reason },
+        );
+      }
+      expect(
+        await admit(runtime.oauth, issued.access_token, "write"),
+      ).toBeUndefined();
+      expect(record).toHaveBeenCalledWith(
+        "iam.delegated-authorization-denied",
+        "denied",
+        { actorType: "user", actorId: accountId, subjectId: accountId },
+        { reason: "resource_admission_denied" },
+      );
+      const audit = JSON.stringify(record.mock.calls);
+      for (const secret of [
+        sid.value,
+        other.sid.value,
+        code,
+        issued.access_token,
+        issued.refresh_token,
+        redirect,
+      ]) {
+        expect(audit).not.toContain(secret);
+      }
+    });
+
+    it("withholds credentials after revocation before provider resume or before code exchange", async () => {
+      const { accountId, sid, client } = await fixture();
+      const user = browser(sid.value);
+      const publicId = client.state.publicId;
+      const page = await prompt(publicId, user);
+      const resume = await continuation(
+        await user.request(page, { selected: ["read"] }),
+      );
+      await store.write(accountId, (writer) =>
+        writer.revokeAccountGrants(accountId),
+      );
+      const denied = await user.request(resume);
+      expect(new URL(location(denied)).searchParams.get("error")).toBe(
+        "access_denied",
+      );
+      const code = await approve(user, await prompt(publicId, user), ["read"]);
+      await store.write(accountId, (writer) =>
+        writer.revokeAccountGrants(accountId),
+      );
+      expect((await exchange(publicId, code)).status).toBe(400);
+    });
+
+    it("erases account-linked OAuth interactions, provider artifacts, families, confirmation attempts, and exports together", async () => {
+      const { accountId, sid, client } = await fixture();
+      const user = browser(sid.value);
+      const publicId = client.state.publicId;
+      const code = await approve(user, await prompt(publicId, user));
+      const issued = await tokens(await exchange(publicId, code));
+      await prompt(publicId, user);
+      const iamDb = db.$pickTables<keyof IamDatabase>();
+      const outbox = (trx: typeof iamDb) =>
+        new KyselyOutboxWriterAdapter(trx as never);
+      const exports = new KyselyAccountExportAdapter(iamDb, outbox);
+      const now = new Date();
+      const deletionId = randomUUID();
+      const exportId = randomUUID();
+      expect(await exports.reserve(accountId, exportId, now)).toMatchObject({
+        created: true,
+      });
+      await db
+        .insertInto("iam_critical_client_attempts")
+        .values({ user_id: accountId, timestamps: [now] })
+        .execute();
+      const linked = [
+        "iam_oauth_pending",
+        "iam_oauth_families",
+        "iam_oauth_artifacts",
+        "iam_delegated_grants",
+      ] as const;
+      async function rows(table: (typeof linked)[number]) {
+        return db
+          .selectFrom(table)
+          .select("account_id")
+          .where("account_id", "=", accountId)
+          .execute();
+      }
+      for (const table of linked) {
+        expect(await rows(table)).not.toHaveLength(0);
+      }
+      await db
+        .updateTable("iam_users")
+        .set({ status: "pending_deletion" })
+        .where("id", "=", accountId)
+        .execute();
+      await db
+        .insertInto("iam_account_deletions")
+        .values({
+          id: deletionId,
+          user_id: accountId,
+          previous_status: "active",
+          cancellation_token_hash: randomUUID(),
+          requested_at: now,
+          scheduled_for: now,
+          cancelled_at: null,
+          executed_at: null,
+          legal_hold_reason: null,
+        })
+        .execute();
+      const deletion = new KyselyAccountDeletionAdapter(iamDb, outbox);
+      expect(await deletion.eraseIfDue(deletionId, new Date())).toBe(accountId);
+      expect(
+        await deletion.readAffectedUserDeliveryEligibility(accountId),
+      ).toBe("erased");
+      for (const table of linked) {
+        expect(await rows(table)).toEqual([]);
+      }
+      expect(
+        await db
+          .selectFrom("iam_critical_client_attempts")
+          .select("user_id")
+          .where("user_id", "=", accountId)
+          .execute(),
+      ).toEqual([]);
+      expect(
+        await db
+          .selectFrom("iam_account_exports")
+          .select("id")
+          .where("id", "=", exportId)
+          .execute(),
+      ).toEqual([]);
+      expect(
+        await admit(runtime.oauth, issued.access_token, "read"),
+      ).toBeUndefined();
     });
   },
 );

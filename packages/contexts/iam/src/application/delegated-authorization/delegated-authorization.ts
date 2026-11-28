@@ -4,7 +4,10 @@ import {
   AuthorizationGrant,
   type AuthorizationTarget,
 } from "#domain/delegated-authorization/authorization-grant.entity";
-import type { ProtectedResource } from "#domain/delegated-authorization/client-application.entity";
+import type {
+  ClientApplication,
+  ProtectedResource,
+} from "#domain/delegated-authorization/client-application.entity";
 
 import {
   type ConnectedAuthorization,
@@ -51,6 +54,15 @@ export class DelegatedAuthorization {
     return resource && client && policy
       ? { resource, client, policy }
       : undefined;
+  }
+
+  describeGrant(client: ClientApplication, resourceId: string) {
+    const resource = this.resources.get(resourceId);
+    return {
+      requiredPermissions:
+        (resource && client.policyFor(resource)?.required) ?? [],
+      permissionDescriptions: resource?.permissions ?? [],
+    };
   }
 
   async prepare(
@@ -236,6 +248,7 @@ export function delegatedAuthorizationApplication({
                 applicationName: client.state.displayName,
                 resourceId: state.resourceId,
                 permissions: state.permissions.map(({ code }) => code),
+                ...authority.describeGrant(client, state.resourceId),
                 authorizedAt: state.authorizedAt,
                 revokedAt: state.revokedAt,
               });

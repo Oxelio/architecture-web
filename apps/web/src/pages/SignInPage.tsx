@@ -50,11 +50,7 @@ export function SignInPage() {
   async function finishSignIn() {
     const continuation = oauthContinuation(search);
     await queryClient.invalidateQueries({ queryKey: ["currentUser"] });
-    if (continuation) {
-      window.location.assign(continuation);
-    } else {
-      navigate("/profile", { replace: true });
-    }
+    navigate(continuation ?? "/profile", { replace: true });
   }
   const {
     register,

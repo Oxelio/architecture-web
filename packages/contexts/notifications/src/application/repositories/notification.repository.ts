@@ -26,6 +26,7 @@ export abstract class NotificationRepository {
   abstract createForEvent(
     sourceEventId: string,
     notifications: readonly NotificationEntity[],
+    operationKey?: string,
   ): Promise<void>;
   abstract findByIdForRecipient(
     notificationId: string,

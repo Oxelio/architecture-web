@@ -100,6 +100,8 @@ export interface ConnectedAuthorization {
   readonly applicationName: string;
   readonly resourceId: string;
   readonly permissions: readonly string[];
+  readonly requiredPermissions: readonly string[];
+  readonly permissionDescriptions: readonly ResourcePermission[];
   readonly authorizedAt: Date;
   readonly revokedAt: Date | null;
 }

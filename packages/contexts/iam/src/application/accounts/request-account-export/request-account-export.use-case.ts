@@ -66,15 +66,19 @@ export class RequestAccountExportUseCase implements RequestAccountExport {
         this.sessions.findActiveForUser(id.value),
         this.audit.exportFor(input.userId),
       ]);
+      if (!data) {
+        return Result.failure(RequestAccountExportErrors.notFound);
+      }
       const manifest = {
         format: "architecture-account-export",
-        version: 2,
+        version: 3,
         generatedAt: new Date().toISOString(),
         files: [
           "account.json",
           "sessions.json",
           "security-events.json",
           "requests.json",
+          "delegated-authorizations.json",
         ],
       };
       const files = {
@@ -93,12 +97,20 @@ export class RequestAccountExportUseCase implements RequestAccountExport {
         ),
         "security-events.json": JSON.stringify(auditEvents, null, 2),
         "requests.json": JSON.stringify(data.requests, null, 2),
+        "delegated-authorizations.json": JSON.stringify(
+          data.delegatedAuthorizations,
+          null,
+          2,
+        ),
       };
-      await this.store.complete(
+      const completed = await this.store.complete(
         request.id,
         this.archive.build(files),
         new Date(),
       );
+      if (!completed) {
+        return Result.failure(RequestAccountExportErrors.notFound);
+      }
     } catch (error_) {
       const operationError = error_;
       try {

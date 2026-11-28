@@ -47,8 +47,9 @@ describe("account export orchestration", () => {
       readData: async () => ({
         account: { id: user.identifier.value },
         requests: { exports: [], deletions: [] },
+        delegatedAuthorizations: [],
       }),
-      complete: vi.fn(),
+      complete: vi.fn(async () => true),
     };
     const useCase = new RequestAccountExportUseCase(
       new TestPolicies(),

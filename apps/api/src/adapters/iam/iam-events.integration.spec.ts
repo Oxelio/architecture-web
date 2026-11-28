@@ -8,6 +8,13 @@ import {
   createAuditRetention,
 } from "@architecture/audit/application";
 import { KyselyAuditRepositoryAdapter } from "@architecture/audit-persistence-kysely";
+import {
+  createDelegatedApprovalFact,
+  createDelegatedClientChangeFact,
+  createDelegatedRevocationFact,
+  createDelegatedWithdrawalFact,
+  createIamSecurityEvent,
+} from "@architecture/iam/application";
 import { UserEntity } from "@architecture/iam/domain";
 import {
   KyselyAccountDeletionAdapter,
@@ -1973,6 +1980,195 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       expect(
         await db.selectFrom("audit_events").selectAll().execute(),
       ).toHaveLength(1);
+    });
+
+    it("validates and projects all five delegated topics, grouping revocations and honoring account erasure on replay", async () => {
+      const identifier = UserEntity.create().identifier;
+      const userId = identifier.value;
+      const administratorId = randomUUID();
+      await createIamRecipient(userId);
+      await createIamRecipient(administratorId, "admin");
+      const occurredAt = new Date();
+      const common = { userId, operationId: randomUUID(), occurredAt };
+      const target = {
+        grantId: randomUUID(),
+        clientId: randomUUID(),
+        resourceId: "synthetic",
+      };
+      const actor = { actorType: "user", actorId: userId } as const;
+      const facts = [
+        createDelegatedClientChangeFact({
+          ...common,
+          clientId: target.clientId,
+          administratorId,
+          kind: "registered",
+          revision: 0,
+        }),
+        createDelegatedApprovalFact({
+          ...common,
+          ...target,
+          approval: { created: true, addedPermissions: ["read"] },
+        }),
+        createDelegatedApprovalFact({
+          ...common,
+          ...target,
+          operationId: randomUUID(),
+          approval: { created: false, addedPermissions: ["write"] },
+        }),
+        createDelegatedWithdrawalFact({
+          ...common,
+          ...target,
+          actor,
+          permissions: ["write"],
+        }),
+        createDelegatedRevocationFact({
+          ...common,
+          actor,
+          reason: "user_revocation",
+          affectedGrantCount: 2,
+        }),
+      ] as const;
+      const grouped = facts[4];
+      const pseudonymizer = new Sha256AuditPseudonymizerAdapter();
+      const audit = new AuditIntegrationEventHandler(
+        createAuditEventConsumer(
+          new KyselyAuditRepositoryAdapter(db as never),
+          pseudonymizer,
+        ),
+        { getRetentionDays: async () => 365 },
+      );
+      const notification = recipientHandler(["email"]);
+      const router = new IntegrationEventRouter([audit, notification]);
+      for (const fact of facts) {
+        await expect(router.dispatch({ ...fact, version: 2 })).rejects.toThrow(
+          "version",
+        );
+        await expect(
+          audit.handle({
+            ...fact,
+            payload: { ...fact.payload, credential: "unexpected" },
+          }),
+        ).rejects.toThrow("fact");
+        await router.dispatch(fact);
+      }
+      await Promise.all([
+        router.dispatch(grouped),
+        notification.handle({ ...grouped, eventId: randomUUID() }),
+      ]);
+      const auditRows = await db
+        .selectFrom("audit_events")
+        .selectAll()
+        .execute();
+      expect(auditRows).toHaveLength(5);
+      expect(
+        auditRows.find((entry) => entry.type === facts[0]?.topic),
+      ).toMatchObject({
+        actor_id: administratorId,
+        subject_id: administratorId,
+      });
+      expect(
+        auditRows.find((entry) => entry.type === grouped.topic)?.metadata,
+      ).toMatchObject({ affectedGrantCount: 2 });
+      expect(
+        JSON.stringify(auditRows.map((entry) => entry.metadata)),
+      ).not.toContain(userId);
+      expect(
+        await db
+          .selectFrom("notifications")
+          .select(["recipient_id", "type"])
+          .execute(),
+      ).toEqual(
+        expect.arrayContaining(
+          facts
+            .filter((_, index) => [1, 2, 4].includes(index))
+            .map((fact) => ({ recipient_id: userId, type: fact.topic })),
+        ),
+      );
+      expect(
+        await db.selectFrom("notifications").select("id").execute(),
+      ).toHaveLength(3);
+      const send = vi.fn().mockRejectedValue(new Error("Provider unavailable"));
+      const delivery = new DeliverPendingNotificationsUseCase(
+        notifications,
+        [{ channel: "email", send }],
+        recipientDirectory(),
+      );
+      await delivery.execute();
+      expect(send).toHaveBeenCalledTimes(3);
+
+      const user = await new KyselyUserAdapter(db as never, writer).findById(
+        identifier,
+      );
+      if (!user) {
+        throw new Error("Missing fixture user");
+      }
+      const accountDeletion = accountDeletionStore();
+      const deletionId = randomUUID();
+      user.requestDeletion();
+      expect(
+        await accountDeletion.request({
+          user,
+          previousStatus: "active",
+          requireAnotherAdministrator: false,
+          id: deletionId,
+          tokenHash: randomUUID(),
+          now: occurredAt,
+          scheduledFor: new Date(occurredAt.getTime() - 1),
+          confirmedGracePeriodDays: 14,
+        }),
+      ).toBe("saved");
+      expect(await accountDeletion.eraseIfDue(deletionId, new Date())).toBe(
+        userId,
+      );
+      expect(
+        await accountDeletion.readAffectedUserDeliveryEligibility(userId),
+      ).toBe("erased");
+      await router.dispatch(
+        createIamSecurityEvent({
+          type: "account.deletion.executed",
+          eventId: randomUUID(),
+          occurredAt: new Date(),
+          pseudonymousSubject: pseudonymizer.reference(userId),
+        }),
+      );
+      const lateGrant = createDelegatedApprovalFact({
+        ...common,
+        ...target,
+        operationId: randomUUID(),
+        approval: { created: true, addedPermissions: ["read"] },
+      });
+      await router.dispatch(lateGrant);
+      const lateAudit = await db
+        .selectFrom("audit_events")
+        .selectAll()
+        .where("id", "=", lateGrant.eventId)
+        .executeTakeFirstOrThrow();
+      expect(lateAudit).toMatchObject({
+        actor_id: null,
+        subject_id: null,
+        subject_reference: pseudonymizer.reference(userId),
+      });
+      expect(
+        await db.selectFrom("notifications").select("id").execute(),
+      ).toHaveLength(3);
+      await db
+        .updateTable("notification_deliveries")
+        .set({ available_at: new Date(0) })
+        .execute();
+      await delivery.execute();
+      expect(send).toHaveBeenCalledTimes(3);
+      const suppressed = await db
+        .selectFrom("notification_deliveries")
+        .selectAll()
+        .execute();
+      expect(suppressed).toHaveLength(3);
+      for (const row of suppressed) {
+        expect(row).toMatchObject({
+          status: "suppressed",
+          suppression_reason: "account_erased",
+          destination: null,
+        });
+      }
     });
 
     it("rolls back aggregate and outbox together, then retries using fresh aggregate state", async () => {

@@ -63,6 +63,7 @@ import { getAllMigrations } from "#app/scripts/migrations.provider";
 import type { AppDatabase } from "#composition-root/database.module";
 import { buildIamModule } from "#composition-root/iam.module";
 import { buildClientAdministrationRoutes } from "#iam/routes/client-administration.routes";
+import { buildConnectedApplicationsRoutes } from "#iam/routes/connected-applications.routes";
 import { buildIamRoutes } from "#iam/routes/index";
 import { buildSecurityRoutes } from "#iam/security/security.routes";
 import { errorHandler } from "#types/error-handler";
@@ -399,7 +400,7 @@ describe.skipIf(!enabled)("IAM PostgreSQL/Redis security boundaries", () => {
     return { user, authenticator, users, identities, passwords };
   }
 
-  async function seedDelegation(user: UserEntity) {
+  async function seedDelegation(user: UserEntity, permissions = ["read"]) {
     const registered = ClientApplication.register(
       randomUUID(),
       "Synthetic client",
@@ -410,8 +411,8 @@ describe.skipIf(!enabled)("IAM PostgreSQL/Redis security boundaries", () => {
     const accountId = user.identifier.value;
     const clientId = registered.value.state.id;
     const grant = AuthorizationGrant.authorize(
-      { accountId, clientId, resourceId: "synthetic" },
-      ["read"],
+      { accountId, clientId, resourceId: clientResource.id },
+      permissions,
       new Date(),
     );
     const delegated = new KyselyDelegatedAuthorizationAdapter(iamDb, outbox);
@@ -425,7 +426,11 @@ describe.skipIf(!enabled)("IAM PostgreSQL/Redis security boundaries", () => {
           enabled: true,
           revision: 1,
           policies: [
-            { resourceId: "synthetic", required: ["read"], optional: [] },
+            {
+              resourceId: clientResource.id,
+              required: ["read"],
+              optional: ["write"],
+            },
           ],
         }),
         accountId,
@@ -703,6 +708,102 @@ describe.skipIf(!enabled)("IAM PostgreSQL/Redis security boundaries", () => {
       expect(recorded).not.toContain(secret);
     }
   });
+  it("lists, restricts and revokes only the authenticated account's connected applications", async () => {
+    const { user } = await account();
+    const other = (await account()).user;
+    const grant = await seedDelegation(user, ["read", "write"]);
+    const second = await seedDelegation(user);
+    const otherGrant = await seedDelegation(other);
+    const session = await oldSession(user);
+    const origin = "https://web.example.test";
+    const headers = { origin, cookie: `sid=${session.identifier.value}` };
+    const path = "/me/connected-applications";
+    const app = Fastify({ logger: false });
+    await app.register(authPlugin, {
+      sessionCookieName: "sid",
+      resolveSession: module.iam.authentication.resolveSession,
+    });
+    await app.register(
+      buildConnectedApplicationsRoutes(
+        module.iam.delegatedAuthorization,
+        origin,
+      ),
+    );
+    try {
+      expect((await app.inject({ url: path })).statusCode).toBe(401);
+      const connected = await app.inject({ url: path, headers });
+      expect(connected.statusCode).toBe(200);
+      expect(connected.json().data).toEqual(
+        expect.arrayContaining([
+          {
+            id: grant,
+            applicationName: "Synthetic client",
+            resourceId: clientResource.id,
+            authorizedAt: expect.any(String),
+            permissions: [
+              { code: "read", description: "Read", required: true },
+              { code: "write", description: "Write", required: false },
+            ],
+          },
+        ]),
+      );
+      expect(connected.json().data).toHaveLength(2);
+      expect(connected.body).not.toContain(otherGrant);
+      expect(connected.body).not.toContain(session.identifier.value);
+      const withdraw = `${path}/${grant}/permissions/write`;
+      expect(
+        (
+          await app.inject({
+            method: "DELETE",
+            url: withdraw,
+            headers: { ...headers, origin: "https://other.example.test" },
+          })
+        ).statusCode,
+      ).toBe(403);
+      expect(
+        (
+          await app.inject({
+            method: "DELETE",
+            url: `${path}/${otherGrant}`,
+            headers,
+          })
+        ).statusCode,
+      ).toBe(404);
+      expect(
+        (await app.inject({ method: "DELETE", url: withdraw, headers }))
+          .statusCode,
+      ).toBe(204);
+      const restricted = (await app.inject({ url: path, headers })).json().data;
+      expect(
+        restricted.find((item: { id: string }) => item.id === grant)
+          ?.permissions,
+      ).toEqual([{ code: "read", description: "Read", required: true }]);
+      expect(
+        (
+          await app.inject({
+            method: "DELETE",
+            url: `${path}/${second}`,
+            headers,
+          })
+        ).statusCode,
+      ).toBe(204);
+      expect(
+        (await app.inject({ method: "DELETE", url: path, headers })).statusCode,
+      ).toBe(204);
+      expect((await app.inject({ url: path, headers })).json()).toEqual({
+        data: [],
+      });
+      const remaining = await db
+        .selectFrom("iam_delegated_grants")
+        .select("revoked_at")
+        .where("id", "=", otherGrant)
+        .executeTakeFirstOrThrow();
+      expect(remaining.revoked_at).toBeNull();
+    } finally {
+      await app.close();
+    }
+  });
+
   it("administers approved clients over first-party HTTP, revokes grants on disablement, and records only committed changes", async () => {
     const { user } = await account(true);
     const session = await oldSession(user);
@@ -2357,6 +2458,22 @@ describe.skipIf(!enabled)("IAM PostgreSQL/Redis security boundaries", () => {
     const grant = await seedDelegation(user);
     const now = new Date();
     const scheduledFor = new Date(now.getTime() + 60_000);
+    await seedDelegation((await account()).user);
+    const before = await exportStore.readData(userId);
+    expect(before?.delegatedAuthorizations).toEqual([
+      {
+        applicationId: expect.any(String),
+        applicationName: "Synthetic client",
+        resourceId: clientResource.id,
+        status: "active",
+        authorizedAt: expect.any(Date),
+        revokedAt: null,
+        permissions: ["read"],
+      },
+    ]);
+    expect(JSON.stringify(before?.delegatedAuthorizations)).not.toContain(
+      grant,
+    );
     await expect(
       exportStore.reserve(userId, exportId, now),
     ).resolves.toMatchObject({ created: true });
@@ -2388,7 +2505,7 @@ describe.skipIf(!enabled)("IAM PostgreSQL/Redis security boundaries", () => {
             const waiting = await sql<{ waiting: boolean }>`select exists (
           select 1 from pg_stat_activity
           where datname = current_database() and wait_event_type = 'Lock'
-          and query like 'select "id" from "iam_users"%for update'
+          and query like 'select "status" from "iam_users"%for update'
         ) as waiting`.execute(db);
             return waiting.rows[0]?.waiting;
           },
@@ -2397,10 +2514,9 @@ describe.skipIf(!enabled)("IAM PostgreSQL/Redis security boundaries", () => {
         .toBe(true);
       released.resolve(undefined);
       expect(await erasure).toBe(userId);
-      expect(await result).toEqual([
-        { status: "rejected", reason: expect.any(Error) },
-      ]);
+      expect(await result).toEqual([{ status: "fulfilled", value: false }]);
       expect(await delegatedEpoch(user)).toBeUndefined();
+      expect(await exportStore.readData(userId)).toBeNull();
       expect(
         await db
           .selectFrom("iam_delegated_grants")

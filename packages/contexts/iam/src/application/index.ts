@@ -417,6 +417,7 @@ export {
 export type {
   DelegatedAuthorizationApplication,
   DelegatedAuthorizationDependencies,
+  DelegatedAuthorizationError,
   DelegatedAuthorizationReader,
   DelegatedAuthorizationStore,
   DelegatedAuthorizationWriter,

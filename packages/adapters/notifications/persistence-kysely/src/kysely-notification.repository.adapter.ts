@@ -43,6 +43,7 @@ export class KyselyNotificationRepositoryAdapter extends NotificationRepository 
   async createForEvent(
     sourceEventId: string,
     notifications: readonly NotificationEntity[],
+    operationKey?: string,
   ): Promise<void> {
     if (
       notifications.some(
@@ -52,18 +53,25 @@ export class KyselyNotificationRepositoryAdapter extends NotificationRepository 
       throw new Error("Notification snapshot must belong to its source event");
     }
     await this.db.transaction().execute(async (transaction) => {
+      const keys = [
+        ...new Set(
+          operationKey ? [sourceEventId, operationKey] : [sourceEventId],
+        ),
+      ].sort();
       const consumption = await transaction
         .insertInto("notification_consumptions")
-        .values({
-          source_event_id: sourceEventId,
-          consumed_at: sql<Date>`clock_timestamp()`,
-        })
+        .values(
+          keys.map((key) => ({
+            source_event_id: key,
+            consumed_at: sql<Date>`clock_timestamp()`,
+          })),
+        )
         .onConflict((conflict) =>
           conflict.column("source_event_id").doNothing(),
         )
         .returning("source_event_id")
-        .executeTakeFirst();
-      if (!consumption) {
+        .execute();
+      if (consumption.length !== keys.length) {
         return;
       }
       for (const notification of notifications) {

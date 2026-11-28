@@ -132,6 +132,8 @@ it("rejects unsupported requests and projects only the owning account's safe gra
         applicationName: "Synthetic client",
         resourceId: resource.id,
         permissions: ["read", "write"],
+        requiredPermissions: ["read"],
+        permissionDescriptions: resource.permissions,
         authorizedAt: f.initialGrant.state.authorizedAt,
         revokedAt: null,
       },

@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 
 import {
   DelegatedAuthorization,
+  type SecurityEventRecorder,
   type SessionRepository,
 } from "@architecture/iam/application";
 import type { ProtectedResource } from "@architecture/iam/domain";
@@ -36,6 +37,7 @@ export function createOAuthProvider(
   store: KyselyDelegatedAuthorizationAdapter,
   sessions: SessionRepository,
   resources: readonly ProtectedResource[],
+  audit?: SecurityEventRecorder,
 ) {
   redactProviderDiagnostics();
   const authority = new DelegatedAuthorization(resources);
@@ -193,10 +195,13 @@ export function createOAuthProvider(
   });
   provider.proxy = options.trustProxy;
 
-  const ingress = new WeakMap<
-    IncomingMessage,
-    { deadline: number; sid: string | undefined }
-  >();
+  interface Ingress {
+    deadline: number;
+    sid: string | undefined;
+    denied: boolean;
+    accountId?: string;
+  }
+  const ingress = new WeakMap<IncomingMessage, Ingress>();
   provider.silent = true;
   provider.on("server_error", () => {
     transactions.current().serverError = true;
@@ -213,6 +218,7 @@ export function createOAuthProvider(
       await transactions.run("exclusive", request.deadline, async (tx) => {
         tx.actor = await tx.session(request.sid);
         if (tx.actor) {
+          request.accountId = tx.actor.accountId;
           await tx.lock(tx.actor.accountId);
         }
         if (context.path.startsWith("/auth/")) {
@@ -264,9 +270,14 @@ export function createOAuthProvider(
         ) {
           throw rollback;
         }
+        request.denied =
+          tx.replay && (context.status >= 400 || tx.protocolError);
       });
     } catch (error) {
       if (error === rollback && !context.res.destroyed) {
+        if (request) {
+          request.denied = true;
+        }
         context.remove("Set-Cookie");
         return;
       }
@@ -274,6 +285,9 @@ export function createOAuthProvider(
       context.remove("Set-Cookie");
       context.set("Cache-Control", "no-store");
       context.status = error instanceof errors.AccessDenied ? 403 : 503;
+      if (request) {
+        request.denied = context.status === 403;
+      }
       context.body = {
         error: context.status === 403 ? "access_denied" : "server_error",
       };
@@ -336,9 +350,11 @@ export function createOAuthProvider(
       deadline: number,
       sid?: string,
     ) {
-      ingress.set(req, { deadline, sid });
+      const state: Ingress = { deadline, sid, denied: false };
+      ingress.set(req, state);
       try {
         await callback(req, res);
+        return { denied: state.denied, accountId: state.accountId };
       } finally {
         ingress.delete(req);
       }
@@ -348,7 +364,8 @@ export function createOAuthProvider(
       resourceId: string;
       permission: string;
     }) {
-      return transactions.run(
+      let subjectId: string | undefined;
+      const admitted = await transactions.run(
         "shared",
         performance.now() + oauthRequestBudget,
         async (tx) => {
@@ -366,6 +383,7 @@ export function createOAuthProvider(
           ) {
             return;
           }
+          subjectId = lineage.account_id;
           const result = await authority.admit(tx.reader, {
             credential: lineage.authority,
             intendedResourceId: input.resourceId,
@@ -375,6 +393,18 @@ export function createOAuthProvider(
           return result.success ? result.value : undefined;
         },
       );
+      if (!admitted) {
+        await audit?.record(
+          "iam.delegated-authorization-denied",
+          "denied",
+          {
+            actorType: subjectId ? "user" : "anonymous",
+            ...(subjectId && { actorId: subjectId, subjectId }),
+          },
+          { reason: "resource_admission_denied" },
+        );
+      }
+      return admitted;
     },
   };
 }

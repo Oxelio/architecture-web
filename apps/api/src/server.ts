@@ -17,6 +17,7 @@ import {
 } from "./auth.js";
 import { buildApplicationModule } from "./composition-root/application.module.js";
 import { buildClientAdministrationRoutes } from "./features/iam/routes/client-administration.routes.js";
+import { buildConnectedApplicationsRoutes } from "./features/iam/routes/connected-applications.routes.js";
 import { buildIamRoutes } from "./features/iam/routes/index.js";
 import { buildSecurityRoutes } from "./features/iam/security/security.routes.js";
 import {
@@ -84,7 +85,9 @@ export async function buildServer() {
     });
     if (container.oauth) {
       const { buildOAuthRoutes } = await import("#adapters/iam/oauth.routes");
-      await app.register(buildOAuthRoutes(container.oauth));
+      await app.register(
+        buildOAuthRoutes(container.oauth, container.securityEvents),
+      );
     }
 
     // =========================
@@ -107,6 +110,13 @@ export async function buildServer() {
       {
         prefix: `/${apiVersion}/iam`,
       },
+    );
+    await app.register(
+      buildConnectedApplicationsRoutes(
+        container.iam.delegatedAuthorization,
+        container.webOrigin,
+      ),
+      { prefix: `/${apiVersion}/iam` },
     );
     await app.register(buildNotificationRoutes(container.notifications), {
       prefix: `/${apiVersion}/notifications`,

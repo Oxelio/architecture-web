@@ -14,7 +14,7 @@ TOTP secrets are encrypted with AES-256-GCM using a key derived from `SECURITY_E
 
 ## Export and deletion
 
-An export requires recent authentication, fresh password proof and MFA when enabled. Explicit projections build a versioned ZIP containing account/identity data, session metadata, visible audit events and request history. Credentials, bearer session identifiers and MFA secrets are excluded. Binary data expires after 24 hours and is consumed once on download.
+An export requires recent authentication, fresh password proof and MFA when enabled. Explicit projections build a versioned ZIP containing account and identity data, session metadata, visible audit events and request history. The version 3 archive adds `delegated-authorizations.json` with the owner's retained active and revoked grants. Each entry contains the public application identifier and display name, resource identifier, status, authorization and revocation dates, and permission codes. Credentials, bearer session identifiers, MFA secrets, permission generations and provider data are excluded. Binary data expires after 24 hours and is consumed once on download.
 
 Deletion enters `pending_deletion`, invalidates tokens and sessions, and sends a cancellation link to the verified address. Cancellation restores the previous status without restoring sessions. Maintenance processes due requests, honors legal hold, coordinates Audit pseudonymization and expires archives. Audit owns retention purge. The last active administrator is protected against concurrent deletion requests.
 

@@ -11,6 +11,9 @@ export function registerHttpAudit(
     if (!type) {
       return;
     }
+    const delegated =
+      type === "iam.connected-applications.changed" ||
+      type === "iam.delegated-client-administration";
     if (reply.statusCode < 400 && DOMAIN_AUDITED_HTTP_EVENTS.has(type)) {
       return;
     }
@@ -29,8 +32,8 @@ export function registerHttpAudit(
           ...(request.auth ? { actorId: request.auth.userId } : {}),
           ...(request.auth ? { subjectId: request.auth.userId } : {}),
           correlationId: String(request.id),
-          ipAddress: request.ip,
-          ...(request.headers["user-agent"]
+          ...(!delegated && { ipAddress: request.ip }),
+          ...(!delegated && request.headers["user-agent"]
             ? { client: request.headers["user-agent"] }
             : {}),
         },
@@ -72,6 +75,14 @@ function auditTypeFor(method: string, path: string): string | null {
     ],
     [/\/iam\/users\/[^/]+\/role$/, "account.role.changed"],
     [/\/iam\/users\/[^/]+\/(?:activate|suspend)$/, "account.status.changed"],
+    [
+      /\/iam\/me\/connected-applications(?:\/|$)/,
+      "iam.connected-applications.changed",
+    ],
+    [
+      /\/iam\/admin\/delegated-clients(?:\/|$)/,
+      "iam.delegated-client-administration",
+    ],
   ];
   return rules.find(([pattern]) => pattern.test(path))?.[1] ?? null;
 }
@@ -83,4 +94,6 @@ const DOMAIN_AUDITED_HTTP_EVENTS = new Set([
   "account.email.changed",
   "account.role.changed",
   "account.status.changed",
+  "iam.connected-applications.changed",
+  "iam.delegated-client-administration",
 ]);

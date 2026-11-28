@@ -22,6 +22,63 @@ const getInitialLanguage = (): Language => {
 // Group each FR/EN translation pair under one key to preserve structural parity
 // without duplicating the entire resource schema for each locale.
 const localizedCopy = {
+  delegatedConsent: {
+    title: ["Autoriser une application", "Authorize an application"],
+    account: ["Compte connecté : {{account}}", "Signed in as {{account}}"],
+    resource: ["Ressource : {{resource}}", "Resource: {{resource}}"],
+    required: ["Autorisations requises", "Required permissions"],
+    optional: ["Autorisations facultatives", "Optional permissions"],
+    continue: ["Continuer vers les autorisations", "Continue to permissions"],
+    allow: ["Autoriser l’accès", "Allow access"],
+    deny: ["Refuser", "Deny access"],
+    cancel: ["Annuler", "Cancel"],
+    expired: [
+      "Cette demande est expirée ou n’est plus valide. Recommencez depuis l’application.",
+      "This request has expired or is no longer valid. Start again from the application.",
+    ],
+    unavailable: [
+      "Impossible de traiter l’autorisation. Réessayez.",
+      "Could not process the authorization. Try again.",
+    ],
+  },
+  connectedApps: {
+    title: ["Applications connectées", "Connected applications"],
+    empty: ["Aucune application connectée.", "No connected applications."],
+    loadError: [
+      "Impossible de charger les applications connectées.",
+      "Could not load connected applications.",
+    ],
+    changeError: [
+      "Impossible de modifier l’accès. Actualisez la page et réessayez.",
+      "Could not change access. Refresh the page and try again.",
+    ],
+    saved: ["Accès mis à jour.", "Access updated."],
+    since: ["Autorisation accordée le {{date}}", "Authorized on {{date}}"],
+    required: ["Requise", "Required"],
+    requiredConsequence: [
+      "Pour retirer une autorisation requise, révoquez l’accès de l’application.",
+      "To remove a required permission, revoke the application's access.",
+    ],
+    withdraw: ["Retirer « {{permission}} »", "Withdraw {{permission}}"],
+    revoke: [
+      "Révoquer l’accès de {{application}}",
+      "Revoke access for {{application}}",
+    ],
+    revokeAll: ["Révoquer tous les accès", "Revoke all access"],
+    confirmOne: [
+      "Révoquer l’accès de {{application}} ? L’application devra demander une nouvelle autorisation.",
+      "Revoke access for {{application}}? The application will need a new authorization.",
+    ],
+    confirmAll: [
+      "Révoquer l’accès de toutes les applications connectées ?",
+      "Revoke access for all connected applications?",
+    ],
+    confirmPermission: [
+      "Retirer « {{permission}} » de cet accès ?",
+      "Withdraw {{permission}} from this authorization?",
+    ],
+    confirm: ["Confirmer", "Confirm"],
+  },
   delegatedClients: {
     title: [
       "Applications tierces approuvées",

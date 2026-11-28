@@ -1,8 +1,11 @@
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
-import type { PreparedConsent } from "@architecture/iam/application";
-import type { FastifyPluginAsync } from "fastify";
+import type {
+  PreparedConsent,
+  SecurityEventRecorder,
+} from "@architecture/iam/application";
+import type { FastifyPluginAsync, FastifyRequest } from "fastify";
 import { errors } from "oidc-provider";
 import { z } from "zod";
 
@@ -34,6 +37,7 @@ const authParameters = new Set([
 const decision = z.union([
   z.strictObject({ confirm: z.literal(true) }),
   z.strictObject({ deny: z.literal(true) }),
+  z.strictObject({ cancel: z.literal(true) }),
   z.strictObject({ selected: z.array(z.string()).max(100) }),
 ]);
 
@@ -179,18 +183,55 @@ async function finishConsent(
   return { consent: { grantId } };
 }
 
-export function buildOAuthRoutes(oauth: OAuthProvider): FastifyPluginAsync {
+type Denial =
+  | "invalid_request"
+  | "origin_rejected"
+  | "interaction_rejected"
+  | "consent_denied"
+  | "consent_cancelled"
+  | "consent_rejected"
+  | "protocol_denied";
+
+export function buildOAuthRoutes(
+  oauth: OAuthProvider,
+  events?: SecurityEventRecorder,
+): FastifyPluginAsync {
   return async (app) => {
     const issuer = new URL(oauth.issuer);
+    async function auditDenial(
+      request: FastifyRequest,
+      reason: Denial,
+      accountId?: string,
+    ) {
+      try {
+        await events?.record(
+          "iam.delegated-authorization-denied",
+          "denied",
+          {
+            actorType: accountId ? "user" : "anonymous",
+            ...(accountId && { actorId: accountId, subjectId: accountId }),
+            correlationId: String(request.id),
+          },
+          { reason },
+        );
+      } catch {
+        request.log.warn(
+          { requestId: String(request.id) },
+          "Delegated authorization audit failed",
+        );
+      }
+    }
     app.addHook("onRequest", async (request, reply) => {
       reply.header("Cache-Control", "no-store");
       reply.header("Referrer-Policy", "no-referrer");
       if (`${request.protocol}:` !== issuer.protocol) {
+        await auditDenial(request, "invalid_request");
         return reply.status(400).send({ error: "invalid_request" });
       }
       if (protocolRoutes.has(request.routeOptions.url ?? "")) {
         const path = new URL(request.url, oauth.issuer);
         if (!validProtocolTarget(path, oauth.issuer)) {
+          await auditDenial(request, "invalid_request");
           return reply.status(400).send({ error: "invalid_request" });
         }
         const raw = request.raw;
@@ -220,12 +261,15 @@ export function buildOAuthRoutes(oauth: OAuthProvider): FastifyPluginAsync {
         // CORS is deliberately unavailable on the issuer endpoints.
         reply.raw.setHeader("Cache-Control", "no-store");
         reply.raw.setHeader("Referrer-Policy", "no-referrer");
-        await oauth.protocol(
+        const outcome = await oauth.protocol(
           raw,
           reply.raw,
           performance.now() + oauthRequestBudget,
           sid,
         );
+        if (outcome.denied) {
+          await auditDenial(request, "protocol_denied", outcome.accountId);
+        }
         if (reply.raw.statusCode >= 500) {
           request.log.warn(
             { requestId: String(request.id) },
@@ -258,7 +302,7 @@ export function buildOAuthRoutes(oauth: OAuthProvider): FastifyPluginAsync {
     app.post("/token", { config: options.config }, unavailable);
 
     app.route<{ Params: { uid: string } }>({
-      url: "/oauth/consent/:uid",
+      url: "/oauth/consent/:uid/decision",
       method: ["GET", "POST"],
       exposeHeadRoute: false,
       bodyLimit: 2048,
@@ -266,6 +310,7 @@ export function buildOAuthRoutes(oauth: OAuthProvider): FastifyPluginAsync {
       async handler(request, reply) {
         const { uid } = request.params;
         if (!identifier.test(uid)) {
+          await auditDenial(request, "invalid_request");
           return reply.status(400).send({ error: "invalid_request" });
         }
         const post = request.method === "POST";
@@ -275,11 +320,15 @@ export function buildOAuthRoutes(oauth: OAuthProvider): FastifyPluginAsync {
           (request.headers.origin !== oauth.issuer ||
             !request.headers["content-type"]?.startsWith("application/json"))
         ) {
+          await auditDenial(request, "origin_rejected");
           return reply.status(403).send({ error: "access_denied" });
         }
         if (post && !input.success) {
+          await auditDenial(request, "invalid_request");
           return reply.status(400).send({ error: "invalid_request" });
         }
+        let accountId: string | undefined;
+        let denial: Denial | undefined;
         try {
           const response = await oauth.transactions.run(
             "exclusive",
@@ -287,6 +336,7 @@ export function buildOAuthRoutes(oauth: OAuthProvider): FastifyPluginAsync {
             async (tx) => {
               const sid = request.cookies[SESSION_COOKIE_NAME];
               const actor = await tx.session(sid);
+              accountId = actor?.accountId;
               tx.actor = actor;
               if (actor) {
                 await tx.lock(actor.accountId);
@@ -308,6 +358,15 @@ export function buildOAuthRoutes(oauth: OAuthProvider): FastifyPluginAsync {
               if (!pending.consent) {
                 throw new errors.AccessDenied();
               }
+              const account = !post
+                ? await tx.db
+                    .selectFrom("iam_login_identities")
+                    .select("normalized_value")
+                    .where("user_id", "=", actor.accountId)
+                    .orderBy("kind", "desc")
+                    .executeTakeFirst()
+                : undefined;
+              const accountLabel = account?.normalized_value ?? null;
               async function continueProtocol(
                 result: Parameters<typeof oauth.provider.interactionResult>[2],
               ) {
@@ -323,7 +382,7 @@ export function buildOAuthRoutes(oauth: OAuthProvider): FastifyPluginAsync {
               }
               if (details.prompt.name === "login") {
                 if (!post) {
-                  return { payload: { phase: "login" } };
+                  return { payload: { phase: "login", accountLabel } };
                 }
                 if (!input.success || !("confirm" in input.data)) {
                   throw new errors.AccessDenied();
@@ -344,6 +403,7 @@ export function buildOAuthRoutes(oauth: OAuthProvider): FastifyPluginAsync {
                 return {
                   payload: {
                     phase: "consent",
+                    accountLabel,
                     applicationName,
                     resourceUri,
                     required,
@@ -364,18 +424,33 @@ export function buildOAuthRoutes(oauth: OAuthProvider): FastifyPluginAsync {
                 actorId: actor.accountId,
                 publicClientId: details.params["client_id"],
               });
+              if ("error" in result) {
+                if ("deny" in input.data) {
+                  denial = "consent_denied";
+                } else if ("cancel" in input.data) {
+                  denial = "consent_cancelled";
+                } else {
+                  denial = "consent_rejected";
+                }
+              }
               return continueProtocol(result);
             },
           );
-          return "location" in response
-            ? reply.redirect(response.location, 303)
-            : reply.send(response.payload);
+          if (denial) {
+            await auditDenial(request, denial, accountId);
+          }
+          return reply.send(
+            "location" in response
+              ? { location: response.location }
+              : response.payload,
+          );
         } catch (error) {
           reply.raw.removeHeader("Set-Cookie");
           if (
             error instanceof errors.SessionNotFound ||
             error instanceof errors.AccessDenied
           ) {
+            await auditDenial(request, "interaction_rejected", accountId);
             return reply.status(403).send({ error: "access_denied" });
           }
           request.log.warn(

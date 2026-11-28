@@ -165,6 +165,7 @@ export async function buildIamModule(
       delegatedStore,
       sessions,
       resources,
+      events,
     );
   }
   return {
