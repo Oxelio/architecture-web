@@ -1,8 +1,8 @@
 # ADR-0013 — MCP inbound adapter and runtime composition
 
-**Status:** Proposed
+**Status:** Accepted
 
-**Content status:** Proposed
+**Content status:** Accepted
 
 **Document type:** Architecture Decision Record
 
@@ -45,13 +45,18 @@ shares the first-party failure domain.
 
 ## Decision
 
-**Recommended option:** A logically separate MCP inbound adapter composed
-in the existing Fastify API. This recommendation is proposed for structural
-acceptance. Use the existing OAuth admission boundary for the explicitly
-configured MCP resource and invoke the public application contracts. Keep
+**Accepted option:** A logically separate MCP inbound adapter composed
+in the existing Fastify API. Use the existing OAuth admission boundary for the
+explicitly configured MCP resource and invoke the public application contracts. Keep
 resource discovery, transport and the stateless tool/view contracts within
 the adapter. The spike supports this placement without a new persistence or
 cross-context boundary.
+
+The maintainer [accepted the structural decision](https://github.com/Oxelio/architecture-web/issues/214#issuecomment-7247577317)
+on 2026-11-29 for PR #227 at `8af1997f64e2eb3e0a017a0c6b696d840f58feab`,
+following [independent review](https://github.com/Oxelio/architecture-web/pull/227#pullrequestreview-6100561130).
+The [Technical Design](../../technical-designs/TD-MCP-001.md) remains Proposed
+pending technical decisions and hosted-client validation.
 
 ## Consequences
 
@@ -70,5 +75,5 @@ target. Synchronize the [architecture overview](../overview.md),
 [packages](../packages.md), [dependency rules](../dependency-rules.md) and
 [IAM security](../iam-security.md) when an accepted implementation takes
 effect. The accepted [Work #215 activation obligations](https://github.com/Oxelio/architecture-web/issues/215#issuecomment-7243785996)
-remain prerequisites for exposure. Structural acceptance and implementation
-readiness require their own decisions.
+remain prerequisites for real account access. Implementation Readiness and pilot
+exposure require their respective decisions.

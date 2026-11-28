@@ -66,8 +66,8 @@ records the accepted decision for an embedded OAuth protocol adapter with IAM
 as the grant authority. See the [current OAuth boundary](../overview.md#delegated-oauth-boundary)
 for the integrated implementation and activation distinction.
 
-[ADR-0013](0013-mcp-inbound-adapter-and-runtime-composition.md) proposes the
-inbound MCP adapter placement and runtime composition for Work #214.
+[ADR-0013](0013-mcp-inbound-adapter-and-runtime-composition.md) records the
+accepted target for MCP adapter placement in the existing Fastify runtime.
 
 ## Open decisions
 
