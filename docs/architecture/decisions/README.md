@@ -62,8 +62,12 @@ IAM-owned erasure evidence for delivery eligibility.
 recipient directory queries and the API composition adapter.
 
 [ADR-0012](0012-oauth-authorization-server-integration-and-grant-authority.md)
-records the accepted target for an embedded OAuth protocol adapter with IAM as
-the grant authority. It is not yet effective current architecture.
+records the accepted decision for an embedded OAuth protocol adapter with IAM
+as the grant authority. See the [current OAuth boundary](../overview.md#delegated-oauth-boundary)
+for the integrated implementation and activation distinction.
+
+[ADR-0013](0013-mcp-inbound-adapter-and-runtime-composition.md) proposes the
+inbound MCP adapter placement and runtime composition for Work #214.
 
 ## Open decisions
 

@@ -1,0 +1,368 @@
+import {
+  registerAppResource,
+  registerAppTool,
+  RESOURCE_MIME_TYPE,
+} from "@modelcontextprotocol/ext-apps/server";
+import { NodeStreamableHTTPServerTransport } from "@modelcontextprotocol/node";
+import { McpServer } from "@modelcontextprotocol/server";
+import { z } from "zod";
+
+import type { ApplicationModule } from "../../../apps/api/src/composition-root/application.module.js";
+
+import { permissions, type startFixture } from "./fixture.mjs";
+
+type Fixture = Awaited<ReturnType<typeof startFixture>>;
+type Permission = (typeof permissions)[keyof typeof permissions];
+type Denial =
+  "invalid_token" | "insufficient_scope" | "temporarily_unavailable";
+type Admission = { accountId: string } | Denial;
+
+export const toolPermissions = new Map<string, Permission>([
+  ["get_my_account", permissions.account],
+  ["get_notification_preferences", permissions.read],
+  ["set_notification_preference", permissions.write],
+]);
+export const viewUri = "ui://mcp-feasibility/preferences.html";
+const channels = ["email", "slack", "sms"] as const;
+const noArguments = z.strictObject(
+  {},
+  { error: "This tool accepts no arguments." },
+);
+const preferenceInput = z.strictObject(
+  {
+    channel: z.enum(channels, { error: "Choose email, Slack or SMS." }),
+    enabled: z.boolean({ error: "Supply the desired enabled state." }),
+  },
+  { error: "Supply only the channel and desired enabled state." },
+);
+
+// Feasibility seam only. A production classification belongs inside the OAuth adapter.
+async function classify(
+  { module, resource }: Fixture,
+  bearer: string | undefined,
+  permission: Permission,
+  audit = true,
+): Promise<Admission> {
+  if (!bearer) return "invalid_token";
+  const oauth = module.oauth;
+  try {
+    let subjectId: string | undefined;
+    const outcome = await oauth.transactions.run(
+      "shared",
+      performance.now() + 4_000,
+      async (tx) => {
+        const token = await new oauth.artifacts.adapter("AccessToken").find(
+          bearer,
+        );
+        if (!token?.grantId || token.aud !== resource.uri)
+          return "invalid_token";
+        const family = await oauth.artifacts.family(token.grantId);
+        if (
+          !family ||
+          token.accountId !== family.account_id ||
+          family.resource.id !== resource.id ||
+          family.resource.uri !== resource.uri
+        ) {
+          return "invalid_token";
+        }
+        subjectId = family.account_id;
+        const scope =
+          typeof token.scope === "string" ? token.scope.split(/\s+/u) : [];
+        const decision = await oauth.authority.admit(tx.reader, {
+          credential: family.authority,
+          intendedResourceId: resource.id,
+          permission,
+          scope,
+        });
+        if (decision.success) return decision.value;
+        // A currently usable entitlement on this same token distinguishes missing scope from an unusable grant.
+        const current = await oauth.authority.currentEntitlements(
+          tx.reader,
+          family.authority,
+        );
+        return current.some(({ code }) => scope.includes(code))
+          ? "insufficient_scope"
+          : "invalid_token";
+      },
+    );
+    if (audit && typeof outcome === "string") {
+      await module.securityEvents.record(
+        "iam.delegated-authorization-denied",
+        "denied",
+        {
+          actorType: subjectId ? "user" : "anonymous",
+          ...(subjectId && { actorId: subjectId, subjectId }),
+        },
+        { reason: "resource_admission_denied" },
+      );
+    }
+    return outcome;
+  } catch {
+    return "temporarily_unavailable";
+  }
+}
+
+const descriptions = {
+  invalid_token: "Connect an authorized account to continue.",
+  insufficient_scope: "The connection does not have the requested permission.",
+  temporarily_unavailable: "The account service is temporarily unavailable.",
+} as const;
+
+function challenge(metadata: string, permission: Permission, reason: Denial) {
+  const scope = [...new Set([permissions.read, permission])].join(" ");
+  return (
+    'Bearer resource_metadata="' +
+    metadata +
+    '", scope="' +
+    scope +
+    '", error="' +
+    reason +
+    '", error_description="' +
+    descriptions[reason] +
+    '"'
+  );
+}
+
+function denied(metadata: string, permission: Permission, reason: Denial) {
+  return {
+    isError: true,
+    content: [{ type: "text" as const, text: descriptions[reason] }],
+    ...(reason !== "temporarily_unavailable" && {
+      _meta: {
+        "mcp/www_authenticate": [challenge(metadata, permission, reason)],
+      },
+    }),
+  };
+}
+
+function success(data: Record<string, unknown>) {
+  return {
+    structuredContent: data,
+    content: [{ type: "text" as const, text: JSON.stringify(data) }],
+  };
+}
+
+function buildMcpServer(
+  module: ApplicationModule,
+  metadata: string,
+  html: string,
+  authorize: (permission: Permission) => Promise<Admission>,
+  canChangePreferences: () => Promise<boolean>,
+) {
+  const mcp = new McpServer({
+    name: "architecture-web-mcp-feasibility",
+    version: "0.0.0",
+  });
+  function declaredScope(permission: Permission) {
+    return [
+      { type: "oauth2", scopes: [...new Set([permissions.read, permission])] },
+    ] as const;
+  }
+  function guarded<Input>(
+    permission: Permission,
+    execute: (
+      accountId: string,
+      input: Input,
+    ) => Promise<Record<string, unknown>>,
+  ) {
+    return async (input: Input) => {
+      try {
+        const result = await authorize(permission);
+        if (typeof result === "string")
+          return denied(metadata, permission, result);
+        return success(await execute(result.accountId, input));
+      } catch {
+        return denied(metadata, permission, "temporarily_unavailable");
+      }
+    };
+  }
+  registerAppResource(
+    mcp,
+    "Preferences",
+    viewUri,
+    {
+      mimeType: RESOURCE_MIME_TYPE,
+      _meta: { ui: { csp: { connectDomains: [], resourceDomains: [] } } },
+    },
+    async () => ({
+      contents: [{ uri: viewUri, mimeType: RESOURCE_MIME_TYPE, text: html }],
+    }),
+  );
+
+  mcp.registerTool(
+    "get_my_account",
+    {
+      description: "Read a minimal summary of your own account.",
+      inputSchema: noArguments,
+      annotations: { readOnlyHint: true },
+      _meta: { securitySchemes: declaredScope(permissions.account) },
+    },
+    guarded(permissions.account, async (accountId) => {
+      const result = await module.iam.accounts.getCurrentAccount.execute({
+        actorUserId: accountId,
+      });
+      if (!result.success) throw new Error("Account unavailable");
+      const { loginIdentifiers, email, isEmailVerified, createdAt } =
+        result.value;
+      const username = loginIdentifiers.find(
+        ({ kind }) => kind === "username",
+      )?.value;
+      return {
+        identifier: username ?? "••••@••••",
+        ...(email && { emailVerified: isEmailVerified }),
+        createdAt,
+      };
+    }),
+  );
+
+  registerAppTool(
+    mcp,
+    "get_notification_preferences",
+    {
+      description:
+        "Read your optional notification preferences. Preferences do not promise delivery or suppress mandatory notices.",
+      inputSchema: noArguments,
+      annotations: { readOnlyHint: true },
+      _meta: {
+        securitySchemes: declaredScope(permissions.read),
+        ui: { resourceUri: viewUri },
+      },
+    },
+    guarded(permissions.read, async (accountId) => {
+      const result = await module.notifications.getPreferences.execute({
+        actorUserId: accountId,
+      });
+      if (!result.success) throw new Error("Preferences unavailable");
+      return {
+        canChange: await canChangePreferences(),
+        preferences: channels.map((channel) => ({
+          channel,
+          enabled:
+            result.value.find((item) => item.channel === channel)?.enabled ??
+            true,
+        })),
+      };
+    }),
+  );
+
+  mcp.registerTool(
+    "set_notification_preference",
+    {
+      description:
+        "Only when the user asks, set one optional channel to the explicit desired state.",
+      inputSchema: preferenceInput,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+      },
+      _meta: { securitySchemes: declaredScope(permissions.write) },
+    },
+    guarded(
+      permissions.write,
+      async (accountId, input: z.infer<typeof preferenceInput>) => {
+        const result = await module.notifications.updatePreference.execute({
+          actorUserId: accountId,
+          ...input,
+        });
+        if (!result.success) throw new Error("Preference save failed");
+        return { channel: input.channel, enabled: input.enabled };
+      },
+    ),
+  );
+
+  return mcp;
+}
+
+const namedCall = z.object({
+  method: z.literal("tools/call"),
+  params: z.object({ name: z.string() }),
+});
+const httpStatus = {
+  invalid_token: 401,
+  insufficient_scope: 403,
+  temporarily_unavailable: 503,
+};
+
+export async function mountProbe(fixture: Fixture, html: string) {
+  const { api, issuer, resource, module } = fixture;
+  const host = new URL(issuer).host;
+  const metadataPath = "/.well-known/oauth-protected-resource/mcp";
+  const metadata = issuer + metadataPath;
+  await api.register(async (app) => {
+    app.addHook("onRequest", async (request, reply) => {
+      reply.header("Cache-Control", "no-store");
+      if (
+        request.headers.host !== host ||
+        request.protocol !== "https" ||
+        (request.headers.origin !== undefined &&
+          request.headers.origin !== issuer)
+      ) {
+        return reply.code(403).send({ error: "invalid_origin" });
+      }
+    });
+    app.get(metadataPath, { config: { cors: false } }, () => ({
+      resource: resource.uri,
+      authorization_servers: [issuer],
+      scopes_supported: Object.values(permissions),
+      bearer_methods_supported: ["header"],
+    }));
+    app.route({
+      method: ["GET", "DELETE"],
+      url: "/mcp",
+      config: { cors: false },
+      handler: (_request, reply) =>
+        reply.header("Allow", "POST").code(405).send(),
+    });
+    app.post(
+      "/mcp",
+      { bodyLimit: 8192, config: { cors: false } },
+      async (request, reply) => {
+        const bearer = /^Bearer ([A-Za-z0-9._~-]{1,2048})$/iu.exec(
+          request.headers.authorization ?? "",
+        )?.[1];
+        const call = namedCall.safeParse(request.body);
+        const requested = call.success
+          ? toolPermissions.get(call.data.params.name)
+          : undefined;
+        // On this loopback spike only, exercise the RFC HTTP response as well as the host tool-result response.
+        if (requested && request.headers["x-spike-auth-mode"] === "http") {
+          const result = await classify(fixture, bearer, requested);
+          if (typeof result === "string") {
+            if (result !== "temporarily_unavailable")
+              reply.header(
+                "WWW-Authenticate",
+                challenge(metadata, requested, result),
+              );
+            return reply.code(httpStatus[result]).send({ error: result });
+          }
+        }
+        // Final admission always executes in the tool handler. A preliminary HTTP classification grants nothing.
+        const mcp = buildMcpServer(
+          module,
+          metadata,
+          html,
+          (permission) => classify(fixture, bearer, permission),
+          async () =>
+            typeof (await classify(
+              fixture,
+              bearer,
+              permissions.write,
+              false,
+            )) !== "string",
+        );
+        const transport = new NodeStreamableHTTPServerTransport({
+          sessionIdGenerator: undefined,
+          enableJsonResponse: true,
+        });
+        reply.hijack();
+        reply.raw.setHeader("Cache-Control", "no-store");
+        reply.raw.once("close", () => {
+          void mcp.close().catch(() => undefined);
+        });
+        await mcp.connect(transport);
+        await transport.handleRequest(request.raw, reply.raw, request.body);
+      },
+    );
+  });
+}
