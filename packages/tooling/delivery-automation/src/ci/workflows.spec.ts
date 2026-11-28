@@ -218,20 +218,25 @@ describe("CI trust and failure boundaries", () => {
     }
   });
 
-  it("collects native Node coverage before merging and exporting the single artifact", () => {
+  it("collects tooling and spike coverage before merging and exporting the single artifact", () => {
     const steps = shared.jobs["validate"]?.steps ?? [];
     const collect = steps.findIndex(
       (step) => step.run === "pnpm ci:test:tooling",
     );
-    const spike = steps.findIndex((step) =>
+    const delegatedSpike = steps.findIndex((step) =>
       step.run?.includes(
         "--test-reporter-destination=coverage/delegated-authorization/lcov.info",
+      ),
+    );
+    const mcpSpike = steps.findIndex((step) =>
+      step.run?.includes(
+        "--test-reporter-destination=coverage/mcp-spike/lcov.info",
       ),
     );
     const merge = steps.findIndex(
       (step) =>
         step.run ===
-        "node scripts/merge-coverage.ts --with-delegated-authorization",
+        "node scripts/merge-coverage.ts --with-delegated-authorization --with-mcp-spike",
     );
     const upload = steps.findIndex(
       (step) => step.with?.["name"] === "sonar-coverage",
@@ -239,8 +244,12 @@ describe("CI trust and failure boundaries", () => {
     expect(collect).toBeGreaterThan(
       steps.findIndex((step) => step.run === "pnpm ci:test:integration"),
     );
-    expect(spike).toBeGreaterThan(collect);
-    expect(merge).toBeGreaterThan(spike);
+    expect(delegatedSpike).toBeGreaterThan(collect);
+    expect(mcpSpike).toBeGreaterThan(delegatedSpike);
+    expect(steps[mcpSpike]?.env?.["MCP_SPIKE_BROWSER_LCOV"]).toBe(
+      "coverage/mcp-spike-browser/lcov.info",
+    );
+    expect(merge).toBeGreaterThan(mcpSpike);
     expect(upload).toBeGreaterThan(merge);
     expect(
       shared.jobs["node-compatibility"]?.steps?.some(
