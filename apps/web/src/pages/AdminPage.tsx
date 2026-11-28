@@ -330,8 +330,10 @@ export function AdminPage({ currentUserId }: Readonly<AdminPageProps>) {
       {notice ? (
         <AdministrationNotice notice={notice} onClose={() => setNotice(null)} />
       ) : null}
-      <AdminSecurityCenter />
-      <AdminDelegatedClients />
+      <div className="grid gap-5">
+        <AdminSecurityCenter />
+        <AdminDelegatedClients />
+      </div>
     </motion.section>
   );
 
