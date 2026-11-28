@@ -94,11 +94,18 @@ function credentialControls(name: Slot, family?: Family) {
 
 function dashboard(session: ClientSession) {
   const result = session.result;
+  let feedback = "";
+  if (result) {
+    const role = result.success ? "status" : "alert";
+    const label = result.success ? "Success" : "Error";
+    feedback = `<p role="${role}"><strong>${label}:</strong> ${escapeHtml(result.description)}</p>`;
+  }
+
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Manual OAuth client</title></head><body><main>
     <h1>Manual OAuth client</h1>
-    ${result ? `<p role="${result.success ? "status" : "alert"}"><strong>${result.success ? "Success" : "Error"}:</strong> ${escapeHtml(result.description)}</p>` : ""}
+    ${feedback}
     <form action="/authorize" method="post">
       <fieldset><legend>Authorize a registered application</legend>
       <label>Public application ID <input name="clientId" value="${escapeHtml(session.clientId)}" maxlength="128" required></label>
