@@ -1,0 +1,83 @@
+import { readFile } from "node:fs/promises";
+import { createServer, type Server } from "node:https";
+import { promisify } from "node:util";
+
+import type { OAuthProvider } from "#adapters/iam/oauth-provider";
+import { buildServer } from "#app/server";
+import { buildApplicationModule } from "#composition-root/application.module";
+
+import { buildManualOAuthClient } from "./client.js";
+import { clientOrigin, configureFixture, issuer } from "./fixture.js";
+import resource from "./resource.json" with { type: "json" };
+import { manualWeb } from "./web.js";
+
+function listen(server: Server, origin: string) {
+  const { port } = new URL(origin);
+  return new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(Number(port), "127.0.0.1", () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+}
+
+const tlsDirectory = new URL("../../../../.env.manual-oauth/", import.meta.url);
+const dist = new URL("web/", tlsDirectory);
+const [key, cert] = await Promise.all([
+  readFile(new URL("key.pem", tlsDirectory)),
+  readFile(new URL("cert.pem", tlsDirectory)),
+  readFile(new URL("index.html", dist)),
+]);
+const tls = { key, cert };
+configureFixture();
+await import("#app/scripts/migrate-up");
+
+let oauth: OAuthProvider | undefined;
+const api = await buildServer(async () => {
+  const composition = await buildApplicationModule([resource]);
+  oauth = composition.oauth;
+  return composition;
+});
+const client = await buildManualOAuthClient({
+  origin: clientOrigin,
+  issuer,
+  resource,
+  async admit(input) {
+    if (!oauth) {
+      throw new Error("OAuth provider unavailable");
+    }
+    return (await oauth.admit(input)) !== undefined;
+  },
+});
+const webServer = createServer(tls, manualWeb(issuer, dist, api.routing));
+const clientServer = createServer(tls, client.routing);
+
+async function close() {
+  await Promise.allSettled(
+    [webServer, clientServer].map((server) =>
+      promisify(server.close).call(server),
+    ),
+  );
+  await Promise.all([client.close(), api.close()]);
+}
+
+try {
+  await Promise.all([api.ready(), client.ready()]);
+  await listen(webServer, issuer);
+  await listen(clientServer, clientOrigin);
+  console.log("Architecture Web", issuer);
+  console.log("OAuth client", clientOrigin);
+  console.log("Mailpit", "http://127.0.0.1:58025");
+} catch (error) {
+  await close();
+  throw error;
+}
+
+function stop() {
+  void close().catch(() => {
+    process.exitCode = 1;
+  });
+}
+process.once("SIGINT", stop);
+process.once("SIGTERM", stop);

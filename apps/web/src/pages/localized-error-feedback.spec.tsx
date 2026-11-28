@@ -20,12 +20,15 @@ import {
 } from "vitest";
 
 import i18n, { changeLanguage, type Language } from "#app/i18n";
+import { AdminDelegatedClients } from "#components/AdminDelegatedClients";
 import { AdminSecurityCenter } from "#components/AdminSecurityCenter";
+import { ConnectedApplications } from "#components/ConnectedApplications";
 import { SecurityCenter } from "#components/SecurityCenter";
 import type { AdminUser } from "#services/api";
 
 import { AdminPage } from "./AdminPage";
 import { CancelDeletionPage } from "./CancelDeletionPage";
+import { OAuthConsentPage } from "./OAuthConsentPage";
 import { ProfilePage } from "./ProfilePage";
 import { RecoveryPage } from "./RecoveryPage";
 import { SignInPage } from "./SignInPage";
@@ -112,6 +115,16 @@ async function render(page: ReactElement, path = "/") {
             <Routes>
               <Route path="/profile" element={<p>Profile destination</p>} />
               <Route path="/signin" element={<p>Sign-in destination</p>} />
+              <Route
+                path="/oauth/consent/:uid"
+                element={
+                  path.startsWith("/oauth/consent/") ? (
+                    page
+                  ) : (
+                    <p>Consent destination</p>
+                  )
+                }
+              />
               <Route path="*" element={page} />
             </Routes>
           </MemoryRouter>
@@ -164,6 +177,167 @@ async function clickButton(label: string) {
   await act(() => button.click());
 }
 
+describe("delegated authorization pages", () => {
+  const uid = "1234567890abcdef";
+  const path = `/oauth/consent/${uid}`;
+  const prompt = {
+    phase: "consent",
+    accountLabel: "member@example.invalid",
+    applicationName: "Calendar application",
+    applicationId: "calendar-client-a",
+    resourceUri: "https://resource.example.test/calendar",
+    required: [{ code: "read", description: "Read calendar" }],
+    optional: [{ code: "write", description: "Edit calendar" }],
+  };
+
+  it.each([
+    ["Allow access", { selected: ["read"] }],
+    ["Deny access", { deny: true }],
+    ["Cancel", { cancel: true }],
+  ])(
+    "submits the explicit decision from %s and explains a stale interaction",
+    async (button, decision) => {
+      fetchApi.mockResolvedValueOnce(Response.json(prompt));
+      await render(<OAuthConsentPage />, path);
+      await vi.waitFor(() =>
+        expect(container.textContent).toContain("Required permissions"),
+      );
+      expect(container.textContent).toContain(prompt.accountLabel);
+      expect(container.textContent).toContain(prompt.applicationName);
+      expect(container.textContent).toContain(
+        "Public application ID: calendar-client-a",
+      );
+      expect(container.textContent).toContain(prompt.resourceUri);
+      expect(element<HTMLInputElement>('input[type="checkbox"]').checked).toBe(
+        false,
+      );
+      fetchApi.mockResolvedValueOnce(
+        Response.json({ error: "access_denied" }, { status: 403 }),
+      );
+      await clickButton(button);
+      await vi.waitFor(() =>
+        expect(container.textContent).toContain("This request has expired"),
+      );
+      expect(fetchApi).toHaveBeenLastCalledWith(
+        `${path}/decision`,
+        expect.objectContaining({
+          credentials: "same-origin",
+          redirect: "error",
+          method: "POST",
+          body: JSON.stringify(decision),
+        }),
+      );
+      await changeLocale("fr");
+      expect(container.textContent).toContain("Cette demande est expirée");
+    },
+  );
+
+  it("includes explicitly selected optional permissions and leaves technical failures retryable", async () => {
+    fetchApi.mockResolvedValueOnce(Response.json(prompt));
+    await render(<OAuthConsentPage />, path);
+    await vi.waitFor(() =>
+      expect(container.textContent).toContain("Optional permissions"),
+    );
+    await click('input[type="checkbox"]');
+    fetchApi.mockResolvedValueOnce(
+      Response.json({ error: "server_error" }, { status: 503 }),
+    );
+    await clickButton("Allow access");
+    await vi.waitFor(() =>
+      expect(container.textContent).toContain(
+        "Could not process the authorization",
+      ),
+    );
+    expect(fetchApi).toHaveBeenLastCalledWith(
+      `${path}/decision`,
+      expect.objectContaining({
+        body: JSON.stringify({ selected: ["read", "write"] }),
+      }),
+    );
+  });
+
+  it("requires confirmation before withdrawing permissions or revoking a connected application", async () => {
+    const grant = {
+      id: "account-owned-grant",
+      applicationId: "calendar-client-a",
+      applicationName: "Calendar application",
+      status: "active",
+      resourceId: "calendar",
+      authorizedAt: "2026-01-01T00:00:00Z",
+      permissions: [
+        { code: "read", description: "Read calendar", required: true },
+        { code: "write", description: "Edit calendar", required: false },
+      ],
+    };
+    fetchApi.mockResolvedValueOnce(Response.json({ data: [grant] }));
+    await render(<ConnectedApplications userId={user.userId} />);
+    await vi.waitFor(() =>
+      expect(container.textContent).toContain(grant.applicationName),
+    );
+    expect(container.textContent).not.toContain("Withdraw Read calendar");
+    await clickButton("Withdraw Edit calendar");
+    await clickButton("Cancel");
+    expect(fetchApi).toHaveBeenCalledTimes(1);
+    await clickButton("Withdraw Edit calendar");
+    fetchApi.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    fetchApi.mockResolvedValueOnce(
+      Response.json({
+        data: [{ ...grant, permissions: grant.permissions.slice(0, 1) }],
+      }),
+    );
+    await clickButton("Confirm");
+    await vi.waitFor(() =>
+      expect(container.textContent).toContain("Access updated."),
+    );
+    expect(fetchApi.mock.calls[1]?.[0]).toMatch(
+      /\/connected-applications\/account-owned-grant\/permissions\/write$/u,
+    );
+    await clickButton("Revoke access for Calendar application");
+    expect(container.textContent).toContain(
+      "The application will need a new authorization.",
+    );
+    await clickButton("Cancel");
+    await clickButton("Revoke all access");
+    fetchApi.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    fetchApi.mockResolvedValueOnce(Response.json({ data: [] }));
+    await clickButton("Confirm");
+    await vi.waitFor(() =>
+      expect(container.textContent).toContain("No connected applications."),
+    );
+    expect(fetchApi.mock.calls[3]?.[0]).toMatch(/\/connected-applications$/u);
+  });
+
+  it("shows the stable public ID and active status for connected applications with the same name", async () => {
+    const grants = ["calendar-client-a", "calendar-client-b"].map(
+      (applicationId) => ({
+        id: `grant-${applicationId}`,
+        applicationId,
+        applicationName: "Calendar application",
+        resourceId: "calendar",
+        authorizedAt: "2026-01-01T00:00:00Z",
+        status: "active",
+        permissions: [
+          { code: "read", description: "Read calendar", required: true },
+        ],
+      }),
+    );
+    fetchApi.mockResolvedValueOnce(Response.json({ data: grants }));
+    await render(<ConnectedApplications userId={user.userId} />);
+    await vi.waitFor(() =>
+      expect(container.querySelectorAll("article")).toHaveLength(2),
+    );
+    for (const [index, card] of Array.from(
+      container.querySelectorAll("article"),
+    ).entries()) {
+      expect(card.textContent).toContain("Calendar application");
+      expect(card.textContent).toContain(
+        `Public application ID: ${grants[index]?.applicationId}`,
+      );
+      expect(card.textContent).toContain("Active authorization");
+    }
+  });
+});
+
 async function expectFeedback(selector: string, message: string) {
   await vi.waitFor(async () => {
     await act(() => undefined);
@@ -182,6 +356,222 @@ function fieldFeedback(name: string) {
   expect(id).toBeTruthy();
   return document.getElementById(id ?? "")?.textContent;
 }
+
+describe("approved client administration", () => {
+  it("reviews only an actual redirect or permission change and resets after save", async () => {
+    const resource = {
+      id: "synthetic",
+      uri: "https://resource.example.test/account",
+      permissions: [
+        { code: "read", description: "Read" },
+        { code: "write", description: "Write" },
+      ],
+    };
+    const old = {
+      id: "client-id",
+      publicId: "synthetic-client",
+      displayName: "Synthetic app",
+      enabled: true,
+      revision: 7,
+      redirectUris: [
+        "https://client.example.test/callback-A",
+        "https://client.example.test/callback-a",
+      ],
+      policies: [
+        { resourceId: resource.id, required: ["read"], optional: ["write"] },
+      ],
+    };
+    const newUri = "https://client.example.test/callback-B";
+    const updated = { ...old, revision: 8, redirectUris: [newUri] };
+    fetchApi
+      .mockResolvedValueOnce(
+        Response.json({ data: { clients: [old], resources: [resource] } }),
+      )
+      .mockResolvedValueOnce(Response.json({ data: updated }))
+      .mockResolvedValueOnce(
+        Response.json({ data: { clients: [updated], resources: [resource] } }),
+      );
+    await render(<AdminDelegatedClients />);
+    await vi.waitFor(() =>
+      expect(container.textContent).toContain(old.displayName),
+    );
+    await click('button[aria-pressed="false"]');
+    const reviewButton = () =>
+      Array.from(container.querySelectorAll("button")).find(
+        (entry) => entry.textContent?.trim() === "Review configuration",
+      );
+    expect(reviewButton()?.disabled).toBe(true);
+    await enter(
+      "textarea",
+      `  ${old.redirectUris[1]} \n\n ${old.redirectUris[0]} `,
+    );
+    expect(reviewButton()?.disabled).toBe(true);
+    const write = Array.from(
+      container.querySelectorAll<HTMLSelectElement>("fieldset select"),
+    ).at(1);
+    if (!write) {
+      throw new Error("Missing optional permission field");
+    }
+    async function choose(value: string) {
+      await act(() => {
+        write.value = value;
+        write.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+    }
+    await choose("required");
+    expect(reviewButton()?.disabled).toBe(false);
+    await choose("optional");
+    expect(reviewButton()?.disabled).toBe(true);
+    expect(fetchApi).toHaveBeenCalledTimes(1);
+    await enter("textarea", newUri);
+    expect(reviewButton()?.disabled).toBe(false);
+    await clickButton("Review configuration");
+    await enter('input[type="password"]', loginPassword);
+    await click('input[type="checkbox"]');
+    await submit();
+    await expectFeedback("output", "Configuration saved.");
+    expect(reviewButton()?.disabled).toBe(true);
+    expect(fetchApi).toHaveBeenNthCalledWith(
+      2,
+      expect.stringMatching(/\/client-id\/change$/u),
+      expect.objectContaining({
+        body: JSON.stringify({
+          expectedRevision: 7,
+          command: {
+            kind: "configure",
+            redirectUris: [newUri],
+            policies: old.policies,
+          },
+          confirmation: { password: loginPassword },
+        }),
+      }),
+    );
+  });
+
+  it("places registration errors inside the registration form", async () => {
+    fetchApi
+      .mockResolvedValueOnce(
+        Response.json({ data: { clients: [], resources: [] } }),
+      )
+      .mockResolvedValueOnce(
+        failure("delegated_clients.public_id_conflict", 409),
+      );
+    await render(<AdminDelegatedClients />);
+    await clickButton("Register an application");
+    await enter("form label:nth-of-type(1) input", "existing-client");
+    await enter("form label:nth-of-type(2) input", "Synthetic app");
+    await submit();
+    await expectFeedback("form [role='alert']", "already");
+    expect(container.querySelector("output")).toBeNull();
+  });
+
+  it("shows the permanent effect and submits only the confirmed operation at the selected revision", async () => {
+    const old = {
+      id: "client-id",
+      publicId: "synthetic-client",
+      displayName: "Synthetic app",
+      enabled: true,
+      revision: 7,
+      redirectUris: ["https://client.example.test/callback"],
+      policies: [],
+    };
+    const updated = { ...old, enabled: false, revision: 8 };
+    fetchApi
+      .mockResolvedValueOnce(
+        Response.json({ data: { clients: [old], resources: [] } }),
+      )
+      .mockResolvedValueOnce(
+        failure("delegated_clients.confirmation_refused", 403),
+      )
+      .mockResolvedValueOnce(Response.json({ data: updated }))
+      .mockResolvedValueOnce(
+        Response.json({ data: { clients: [updated], resources: [] } }),
+      );
+    await render(<AdminDelegatedClients />);
+    await vi.waitFor(() =>
+      expect(container.textContent).toContain("Synthetic app"),
+    );
+    await click('button[aria-pressed="false"]');
+    await clickButton("Disable");
+    expect(container.textContent).toContain("Disabling permanently revokes");
+    expect(element<HTMLButtonElement>('button[type="submit"]').disabled).toBe(
+      true,
+    );
+    await enter('input[type="password"]', loginPassword);
+    await click('input[type="checkbox"]');
+    await submit();
+    await expectFeedback(
+      'form [role="alert"]',
+      "The confirmation was refused or expired.",
+    );
+    expect(element('form [role="alert"] svg').getAttribute("aria-hidden")).toBe(
+      "true",
+    );
+    expect(fetchApi).toHaveBeenNthCalledWith(
+      2,
+      expect.stringMatching(/\/client-id\/change$/u),
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({
+          expectedRevision: 7,
+          command: { kind: "disable" },
+          confirmation: { password: loginPassword },
+        }),
+      }),
+    );
+    expect(element<HTMLInputElement>('input[type="password"]').value).toBe("");
+    await changeLocale("fr");
+    expect(element('form [role="alert"]').textContent).toContain(
+      "La confirmation a été refusée ou a expiré.",
+    );
+    await enter('input[type="password"]', loginPassword);
+    await click('input[type="checkbox"]');
+    await submit();
+    await expectFeedback("output", "Application désactivée.");
+    expect(element("output svg").getAttribute("aria-hidden")).toBe("true");
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(container.textContent).toContain("Désactivée");
+  });
+
+  it("registers a disabled client without sending an identity or confirmation proof", async () => {
+    const registered = {
+      id: "client-id",
+      publicId: "synthetic-client",
+      displayName: "Synthetic app",
+      enabled: false,
+      revision: 0,
+      redirectUris: [],
+      policies: [],
+    };
+    fetchApi
+      .mockResolvedValueOnce(
+        Response.json({ data: { clients: [], resources: [] } }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ data: registered }, { status: 201 }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ data: { clients: [registered], resources: [] } }),
+      );
+    await render(<AdminDelegatedClients />);
+    await clickButton("Register an application");
+    await enter("form label:nth-of-type(1) input", "synthetic-client");
+    await enter("form label:nth-of-type(2) input", "Synthetic app");
+    await submit();
+    await expectFeedback("output", "Application saved.");
+    expect(fetchApi).toHaveBeenNthCalledWith(
+      2,
+      expect.stringMatching(/\/admin\/delegated-clients$/u),
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({
+          publicId: "synthetic-client",
+          displayName: "Synthetic app",
+        }),
+      }),
+    );
+  });
+});
 
 function failure(code: string, status = 400) {
   return Response.json({ error: { code, message: privateDetail } }, { status });
@@ -342,6 +732,30 @@ describe("sign-in feedback", () => {
     fetchApi.mockResolvedValueOnce(new Response(null, { status: 204 }));
     await click("button");
     expect(container.textContent).toContain("Profile destination");
+  });
+
+  it("continues to the original local consent page only after MFA succeeds", async () => {
+    fetchApi.mockResolvedValueOnce(
+      Response.json({
+        data: {
+          mfaRequired: true,
+          challengeId: "mfa-test-challenge",
+          expiresAt: "",
+        },
+      }),
+    );
+    await render(
+      <SignInPage />,
+      "/?continue=%2Foauth%2Fconsent%2F1234567890abcdef",
+    );
+    await enter('input[name="loginValue"]', "member@example.invalid");
+    await enter('input[name="password"]', loginPassword);
+    await submit();
+    expect(container.textContent).not.toContain("Consent destination");
+    await enter('input[autocomplete="one-time-code"]', "123456");
+    fetchApi.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await click("button");
+    expect(container.textContent).toContain("Consent destination");
   });
 });
 
@@ -772,6 +1186,10 @@ it("retranslates an authorized user-administration error in its existing notice"
   client.setQueryData(["admin", "sessions", user.userId], []);
   client.setQueryData(["admin-security-config"], null);
   client.setQueryData(["admin-security-events"], []);
+  client.setQueryData(["admin-delegated-clients"], {
+    clients: [],
+    resources: [],
+  });
   await render(<AdminPage currentUserId="admin-id" />);
   const row = Array.from(container.querySelectorAll("button")).find((node) =>
     node.textContent?.includes("member@example.invalid"),

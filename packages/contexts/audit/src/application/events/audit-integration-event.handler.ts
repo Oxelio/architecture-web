@@ -2,6 +2,10 @@ import type { IntegrationEventHandler } from "@architecture/messaging/applicatio
 import type { IntegrationEvent } from "@architecture/messaging/domain";
 
 import type { AuditEventConsumer } from "../audit.contracts.js";
+import {
+  delegatedAuditTopics,
+  readDelegatedAuditFact,
+} from "./delegated-audit-event.js";
 
 export const IAM_AUDITED_TOPICS = [
   "iam.sessions-revoked",
@@ -24,6 +28,7 @@ export const IAM_AUDITED_TOPICS = [
   "account.deletion.requested",
   "account.deletion.cancelled",
   "account.deletion.executed",
+  ...delegatedAuditTopics,
 ] as const;
 
 export class AuditIntegrationEventHandler implements IntegrationEventHandler {
@@ -41,6 +46,17 @@ export class AuditIntegrationEventHandler implements IntegrationEventHandler {
     const version = event.topic === "iam.session-started" ? 2 : 1;
     if (event.version !== version) {
       throw new Error("Unsupported audit event version");
+    }
+    const delegated = readDelegatedAuditFact(event);
+    if (delegated) {
+      return this.audit.record({
+        id: event.eventId,
+        type: event.topic,
+        occurredAt: event.occurredAt,
+        result: "success",
+        ...delegated,
+        retentionDays: await this.retention.getRetentionDays(),
+      });
     }
     validateAuditPayload(event);
     let subjectId: unknown;

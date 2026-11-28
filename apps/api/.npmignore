@@ -1,0 +1,6 @@
+.env
+.env.*
+!.env.example
+.npmrc
+coverage/
+test/manual-oauth/

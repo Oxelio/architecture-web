@@ -16,6 +16,8 @@ import {
 import type { NotificationRepository } from "#repositories/notification.repository";
 import type { NotificationPreferenceRepository } from "#repositories/notification-preference.repository";
 
+import { readDelegatedNotification } from "./delegated-notification-event.js";
+
 export class NotificationEventHandlerUseCase implements IntegrationEventHandler {
   readonly topics = Object.keys(notificationPolicies);
 
@@ -34,7 +36,8 @@ export class NotificationEventHandlerUseCase implements IntegrationEventHandler 
     if (event.version !== (event.topic === "iam.session-started" ? 2 : 1)) {
       throw new Error("Unsupported notification event version");
     }
-    const subjectId = notificationSubject(event);
+    const delegated = readDelegatedNotification(event);
+    const subjectId = delegated?.userId ?? notificationSubject(event);
     if (!subjectId?.trim()) {
       throw new Error("Invalid notification event subject");
     }
@@ -62,7 +65,15 @@ export class NotificationEventHandlerUseCase implements IntegrationEventHandler 
         );
       }
     }
-    await this.repository.createForEvent(event.eventId, notifications);
+    if (delegated?.operationKey) {
+      await this.repository.createForEvent(
+        event.eventId,
+        notifications,
+        delegated.operationKey,
+      );
+    } else {
+      await this.repository.createForEvent(event.eventId, notifications);
+    }
   }
 
   private async buildForRecipient(

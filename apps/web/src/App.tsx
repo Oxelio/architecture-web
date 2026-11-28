@@ -9,6 +9,7 @@ import { Link, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { LanguageSwitcher } from "./components/LanguageSwitcher";
 import { useCurrentUser } from "./hooks/useCurrentUser";
 import { cn } from "./lib/cn";
+import { oauthContinuation } from "./lib/oauth-continuation";
 import { getUnreadNotificationCount } from "./services/api";
 
 const HomePage = lazy(() =>
@@ -49,6 +50,16 @@ const AdminPage = lazy(() =>
 const NotificationsPage = lazy(() =>
   import("./pages/NotificationsPage").then((mod) => ({
     default: mod.NotificationsPage,
+  })),
+);
+const OAuthConsentPage = lazy(() =>
+  import("./pages/OAuthConsentPage").then((mod) => ({
+    default: mod.OAuthConsentPage,
+  })),
+);
+const ConnectedApplications = lazy(() =>
+  import("./components/ConnectedApplications").then((mod) => ({
+    default: mod.ConnectedApplications,
   })),
 );
 
@@ -93,9 +104,17 @@ function App() {
             <Route
               path="/signin"
               element={
-                user ? <Navigate to="/profile" replace /> : <SignInPage />
+                user ? (
+                  <Navigate
+                    to={oauthContinuation(location.search) ?? "/profile"}
+                    replace
+                  />
+                ) : (
+                  <SignInPage />
+                )
               }
             />
+            <Route path="/oauth/consent/:uid" element={<OAuthConsentPage />} />
             <Route
               path="/signup"
               element={
@@ -123,6 +142,20 @@ function App() {
                 ) : (
                   <Navigate to="/signin" replace />
                 )
+              }
+            />
+            <Route
+              path="/profile/connected-applications"
+              element={
+                !isLoading &&
+                (user ? (
+                  <ConnectedApplications
+                    key={user.userId}
+                    userId={user.userId}
+                  />
+                ) : (
+                  <Navigate to="/signin" replace />
+                ))
               }
             />
             <Route

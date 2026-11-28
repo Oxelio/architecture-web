@@ -15,9 +15,35 @@ export interface NotificationPolicy {
   readonly mandatory?: boolean;
 }
 
+function delegatedNotificationPolicy(
+  title: string,
+  message: string,
+): NotificationPolicy {
+  return {
+    severity: "warning",
+    title,
+    message,
+    action: "view_account",
+    userChannels: ["email"],
+    mandatory: true,
+  };
+}
+
 export const notificationPolicies: Readonly<
   Record<string, NotificationPolicy>
 > = {
+  "iam.delegated-grant-created": delegatedNotificationPolicy(
+    "Connected application authorized",
+    "You granted an application access to your account.",
+  ),
+  "iam.delegated-grant-extended": delegatedNotificationPolicy(
+    "Connected application access expanded",
+    "You granted additional permissions to a connected application.",
+  ),
+  "iam.delegated-grants-revoked": delegatedNotificationPolicy(
+    "Connected application access revoked",
+    "One or more applications lost access to your account.",
+  ),
   "iam.sessions-revoked": {
     severity: "warning",
     title: "Sessions revoked",

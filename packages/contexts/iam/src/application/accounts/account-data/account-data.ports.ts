@@ -1,4 +1,14 @@
 import type { UserEntity } from "#entities/user.entity";
+
+export interface DelegatedAuthorizationExport {
+  readonly applicationId: string;
+  readonly applicationName: string;
+  readonly resourceId: string;
+  readonly status: "active" | "revoked";
+  readonly authorizedAt: Date;
+  readonly revokedAt: Date | null;
+  readonly permissions: readonly string[];
+}
 export interface AccountExportView {
   readonly id: string;
   readonly status: string;
@@ -16,8 +26,9 @@ export interface AccountExportStore {
   readData(userId: string): Promise<{
     account: Record<string, unknown>;
     requests: Record<string, unknown>;
-  }>;
-  complete(id: string, archive: Uint8Array, now: Date): Promise<void>;
+    delegatedAuthorizations: readonly DelegatedAuthorizationExport[];
+  } | null>;
+  complete(id: string, archive: Uint8Array, now: Date): Promise<boolean>;
   fail(id: string, now: Date): Promise<void>;
   list(userId: string, now: Date): Promise<readonly AccountExportView[]>;
   take(userId: string, id: string, now: Date): Promise<Uint8Array | null>;

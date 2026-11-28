@@ -16,6 +16,8 @@ import {
   SESSION_COOKIE_NAME,
 } from "./auth.js";
 import { buildApplicationModule } from "./composition-root/application.module.js";
+import { buildClientAdministrationRoutes } from "./features/iam/routes/client-administration.routes.js";
+import { buildConnectedApplicationsRoutes } from "./features/iam/routes/connected-applications.routes.js";
 import { buildIamRoutes } from "./features/iam/routes/index.js";
 import { buildSecurityRoutes } from "./features/iam/security/security.routes.js";
 import {
@@ -27,7 +29,11 @@ import { errorHandler } from "./types/error-handler.js";
 
 const apiVersion = "v1";
 
-export async function buildServer() {
+export async function buildServer(
+  createModule: () => ReturnType<
+    typeof buildApplicationModule
+  > = buildApplicationModule,
+) {
   const app = Fastify({
     ...httpLoggingOptions(),
     trustProxy: process.env["TRUST_PROXY"] === "true",
@@ -66,7 +72,7 @@ export async function buildServer() {
   // =========================
   // Composition Root (DI)
   // =========================
-  const container = await buildApplicationModule();
+  const container = await createModule();
 
   app.addHook("onClose", async () => {
     await container.dispose();
@@ -81,6 +87,12 @@ export async function buildServer() {
       resolveSession: container.iam.authentication.resolveSession,
       sessionCookieName: SESSION_COOKIE_NAME,
     });
+    if (container.oauth) {
+      const { buildOAuthRoutes } = await import("#adapters/iam/oauth.routes");
+      await app.register(
+        buildOAuthRoutes(container.oauth, container.securityEvents),
+      );
+    }
 
     // =========================
     // Routes registration
@@ -93,6 +105,22 @@ export async function buildServer() {
       {
         prefix: `/${apiVersion}/iam`,
       },
+    );
+    await app.register(
+      buildClientAdministrationRoutes(
+        container.iam.clientAdministration,
+        container.webOrigin,
+      ),
+      {
+        prefix: `/${apiVersion}/iam`,
+      },
+    );
+    await app.register(
+      buildConnectedApplicationsRoutes(
+        container.iam.delegatedAuthorization,
+        container.webOrigin,
+      ),
+      { prefix: `/${apiVersion}/iam` },
     );
     await app.register(buildNotificationRoutes(container.notifications), {
       prefix: `/${apiVersion}/notifications`,

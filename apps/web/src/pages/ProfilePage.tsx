@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import { useId, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { Link } from "react-router-dom";
 
 import { apiErrorKey, errorMessage } from "#app/lib/error-feedback";
 import { SecurityCenter } from "#components/SecurityCenter";
@@ -597,6 +598,12 @@ export function ProfilePage({ user }: Readonly<ProfilePageProps>) {
 
       {renderFeedback()}
       <SecurityCenter />
+      <Link
+        to="/profile/connected-applications"
+        className="inline-flex rounded-full border border-slate-700 px-4 py-2 text-sm text-sky-300"
+      >
+        {t("connectedApps.title")}
+      </Link>
     </motion.div>
   );
 
