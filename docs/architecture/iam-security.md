@@ -2,7 +2,11 @@
 
 ## Application responsibilities
 
-`packages/contexts/iam/src/application/create-iam.ts` is the single public IAM application factory. It groups all 41 operation contracts by business capability: `accounts` owns account management, password policy, recovery, export, deletion and maintenance; `authentication` owns sign-in, MFA and sessions; `administration` owns account administration, capability consultation and security configuration. The factory only composes use cases; it contains no workflow or runtime dependency lookup.
+`packages/contexts/iam/src/application/create-iam.ts` is the single public IAM
+application factory. It groups use cases under `accounts`, `authentication`,
+`administration`, `clientAdministration` and `delegatedAuthorization`.
+The latter two expose the approved-client and grant operations. The factory
+composes use cases and receives dependencies explicitly.
 
 Each application graph constructs one password validator, factor verifier, reauthentication coordinator, session issuer, administrator authorizer and configuration publisher. Sign-in uses the same `beginSecondFactor` operation exposed by `authentication`; direct and MFA sign-in share session issuance. Account data and MFA management use the recent-authentication coordinator. Critical configuration confirmation reuses its password check and the shared factor verifier. Restoration invokes the same publisher as a direct publication. Policy readers remain operation-scoped at use-case boundaries. Concrete adapters and published-policy reader construction remain in the API composition root.
 
@@ -16,6 +20,7 @@ Each application graph constructs one password validator, factor verifier, reaut
 | Enrollment, challenges, factors and reauthentication             | `authentication/mfa` and `authentication/reauthentication.ts` |
 | Session creation shared by direct and MFA sign-in                | `authentication/issue-session.ts`                             |
 | Export, deletion and IAM maintenance                             | `accounts/account-data`                                       |
+| Approved clients, consent, grants and effective admission        | `delegated-authorization`                                     |
 | SQL queries and atomic persistence                               | `packages/adapters/iam/persistence-kysely`                    |
 | Encryption, tokens, QR, ZIP and cross-context integration        | `apps/api/src/adapters/iam`                                   |
 | HTTP schemas, controllers and presenters                         | `apps/api/src/features/iam`                                   |
@@ -44,13 +49,60 @@ PostgreSQL serializes allowance reservations under the administrative-access fen
 
 While the account is locked, the guard reads the originating session from Redis and checks its owner, generation and expiry. This read determines the order with concurrent revocation. The callback stops at the earlier of the attempt deadline or the two-second storage timeout. SQL locks release when the guard exits, and any late Redis response has no effect. The separate publication transaction again checks version, administrator status, account generation and the last usable administrator. A later conflict leaves any already consumed factor spent.
 
+## Delegated authorization
+
+IAM owns approved clients, consent and grant lifecycles. Client administration
+uses revision checks and confirms critical changes against the current
+administrator and session. The connected-application read joins the account's
+current grants with client identity in one bounded read. Its projection uses
+the public application ID, the display name and explicit active status.
+
+The embedded [OAuth adapter](../../apps/api/src/adapters/iam/oauth-provider.ts)
+supports public clients with exact registered redirect URIs, Authorization Code
+with PKCE S256 and rotating refresh credentials. Consent binds a one-use
+interaction to the account, exact current first-party session, client revision
+and IAM freshness state. The credential family records the grant, resource and
+approved permission generations. Provider credentials are opaque. The adapter
+uses keyed lookup digests and encrypts persisted provider payloads.
+
+Protocol writes and invalidation take the existing administrative-access
+fence exclusively before the applicable account and subordinate locks.
+Connected-application reads and final resource admission use the shared
+fence. The protocol adapter passes transaction-bound IAM readers and writers
+to the authority. Consent finalization, provider artifact writes, code
+consumption and refresh rotation release their successful responses after
+commit. A timeout or unavailable dependency fails closed. Final operation
+admission checks the audience, token scope and current IAM entitlement for
+the requested resource and permission.
+
+Account and client invalidation take effect when their authoritative
+transaction commits. Permission generations let unaffected permissions remain
+usable after partial withdrawal and prevent old credentials from regaining
+withdrawn permissions after regrant. The provider enforces artifact and family
+expiry and confines replay cleanup to the affected family. First-party sign-out
+or session-only revocation leaves delegated grants intact, and delegated grant
+revocation leaves first-party sessions intact. Account security transitions
+that invalidate both are governed by the
+[approved Functional Specification](../specifications/SF-DELEGATED-AUTHORIZATION-001.md).
+
 ## MFA and account data
 
 MFA persistence locks the account before credential and challenge rows. Enrollment cannot replace an enabled factor. Confirmation checks the pending secret and increasing TOTP counter. Activation consumes a matching enrollment confirmation and invalidates sessions. Verification reserves attempts, consumes a factor and consumes its sign-in challenge in one transaction. Invalid attempts commit their counter; exhausted challenges are reused until expiry rather than reset by another password submission.
 
 Export reservations serialize per account. Archive data uses explicit projections and excludes bearer session identifiers as well as password hashes, usable tokens and MFA secrets. Download takes and clears the binary atomically. Generation failure records `failed` and propagates the original technical exception.
 
+Personal export includes `delegated-authorizations.json` with the public
+application identity, resource, status, authorization and revocation dates, and
+permission codes for retained grants. The projection excludes provider artifacts,
+family IDs and permission generations. Export completion locks the account
+before updating the reservation, so erasure cannot be followed by a late ready
+archive.
+
 Deletion requests serialize the last-administrator check, enter the domain's pending-deletion state, invalidate tokens and increment the session version. Cancellation rechecks expiry and consumption inside its transaction and restores the previous status without restoring sessions. Final deletion rechecks due state and legal hold under lock. The same transaction appends the final deletion fact and records IAM's pseudonymous [erasure witness](decisions/0010-iam-erasure-evidence.md). Audit cleanup happens asynchronously and idempotently after commit, preserving unrelated evidence and protecting against delayed facts. Notifications consults IAM's committed eligibility decision for each new affected-user attempt. IAM deletion progresses independently of Notifications and providers.
+
+Final account erasure also removes account-linked grants, freshness state,
+pending OAuth interactions, credential families, provider artifacts, client
+confirmation attempts and exports in the account deletion transaction.
 
 ## Events and partial failures
 

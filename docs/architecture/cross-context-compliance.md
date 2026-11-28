@@ -94,6 +94,32 @@ supported maximum must coordinate this protection with the producer's retention
 configuration. Legal holds preserve event evidence; pseudonymization still
 removes direct identifiers.
 
+## Delegated authorization evidence and delivery
+
+IAM owns the [committed delegated facts](iam-events-reliability.md#delegated-authorization-facts).
+Audit consumes all five and owns actor attribution, retention and the privacy
+projection. Expected protocol, consent and resource-admission refusals use the
+existing Audit acceptance path with minimized reasons and known actor
+references. First-party client administration and connected-application
+mutations use HTTP Audit for refusal and technical-failure outcomes.
+Committed facts provide mutation evidence. Delegated evidence excludes
+credentials and provider artifacts.
+
+Notifications owns recipient selection and delivery for grant creation,
+permission extension and grouped revocation. Its current policies select
+the affected account for an inbox notification and, when an eligible
+destination is available, email. Client changes and permission withdrawal
+have Audit projections.
+
+IAM finalizes erasure and its witness in PostgreSQL. After commit, Audit applies
+its privacy marker when handling deletion and late facts. Notifications resolves
+recipients through IAM at intake and checks committed eligibility before each
+affected-user provider attempt. A late fact for an erased account has no
+recipient and the worker suppresses queued attempts once IAM confirms erasure. An
+already-admitted external send follows the existing
+[delivery eligibility boundary](delivery-eligibility-after-account-erasure.md).
+The personal export's delegated authorization projection remains owned by IAM.
+
 ## Retention execution
 
 The existing non-overlapping process polling helper runs Audit purge hourly.

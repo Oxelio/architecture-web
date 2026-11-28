@@ -86,6 +86,12 @@ API composition implements the Notifications recipient directory with
 IAM's `AccountRecipientReader` and `AffectedUserDeliveryEligibilityReader`.
 IAM persistence owns the queries. See [ADR-0011](decisions/0011-iam-recipient-directory-queries.md).
 
+The OAuth bridge is private to [the API](../../apps/api/src/adapters/iam).
+It embeds `oidc-provider` and uses the public IAM `DelegatedAuthorization`
+authority with transaction-bound reader and writer contracts. Provider models,
+storage hooks and Fastify routing stay within that adapter. The two public
+IAM subpaths carry the delegated authorization contracts and domain types.
+
 | Application port                 | Composed implementation                               |
 | -------------------------------- | ----------------------------------------------------- |
 | `UserRepository`                 | `KyselyUserAdapter`                                   |
@@ -101,11 +107,13 @@ IAM persistence owns the queries. See [ADR-0011](decisions/0011-iam-recipient-di
 | `MfaStore`                       | `KyselyMfaAdapter`                                    |
 | `AccountExportStore`             | `KyselyAccountExportAdapter`                          |
 | `AccountDeletionStore`           | `KyselyAccountDeletionAdapter`                        |
+| `ClientAdministrationStore`      | `KyselyDelegatedAuthorizationAdapter`                 |
+| `DelegatedAuthorizationStore`    | `KyselyDelegatedAuthorizationAdapter`                 |
 | `OutboxWriter`                   | `KyselyOutboxWriterAdapter`                           |
 | `OutboxRepository`               | `KyselyOutboxRepositoryAdapter`                       |
 | `AuditRepository`                | `KyselyAuditRepositoryAdapter`                        |
 | `NotificationRepository`         | `KyselyNotificationRepositoryAdapter`                 |
-| `NotificationRecipientDirectory` | `KyselyIamNotificationRecipientDirectoryAdapter`      |
+| `NotificationRecipientDirectory` | `IamNotificationRecipientDirectoryAdapter`            |
 | `NotificationDelivery` (email)   | `NodemailerNotificationDeliveryAdapter`               |
 | `NotificationDelivery` (Slack)   | `SlackWebhookNotificationDeliveryAdapter`             |
 | `NotificationDelivery` (SMS)     | `SmsWebhookNotificationDeliveryAdapter`               |
@@ -129,6 +137,12 @@ and Notifications migrations live respectively in
 `packages/adapters/messaging/persistence-kysely`, `packages/adapters/audit/persistence-kysely`, and
 `packages/adapters/notifications/persistence-kysely`.
 Redis stores expiring sessions, a per-user sorted set, resend rate limits and bounded recovery-origin attempt windows independent of Audit delivery.
+
+IAM PostgreSQL also stores approved clients, grants, consent freshness state,
+client confirmation attempts and the provider's pending interactions,
+credential families and artifacts. Migrations 012–014 add these representations
+to the IAM persistence schema. The OAuth adapter binds provider artifact writes
+to the IAM transaction. See [IAM security](iam-security.md#delegated-authorization).
 
 Application use cases own security orchestration; capability adapters own SQL and atomic operations. Audit owns its own persistence. See [IAM security](iam-security.md).
 
@@ -157,7 +171,15 @@ For the IAM correction, the maintainer explicitly authorized these replacements:
 
 `createIam` callers supply one `IamDependencies` contract containing explicit repositories, checks, outbound ports and outbox, with the existing account, authentication, session, password and recovery reader contracts combined through `policies`. Operation-aware readers retain registration, sign-in and account-security projections. Second-factor handling and shared application coordination are constructed internally. Adapter implementers must support conditional credential-use recording, identity replacement that preserves administration, and administrative-access queries through `UserQueryRepository`. The unit of work provides transaction-bound `userQueries`; `UserRepository` remains limited to account aggregate commands/loads. All in-repository implementations and doubles are migrated together. This is a targeted source-contract migration, not a new package publication or SemVer policy. Package identities and public subpaths remain unchanged.
 
-The application composition API exposes only `createIam`, returning `IamApplication.accounts`, `.authentication` and `.administration` through the public `AccountsApplication`, `AuthenticationApplication` and `AdministrationApplication` interfaces. Consumers migrate flat calls such as `iam.signIn` to `iam.authentication.signIn`, and former security calls such as `security.requestRecovery` to `iam.accounts.requestRecovery`. The `createIamSecurity`, `IamSecurityApplication` and `IamSecurityDependencies` composition exports are removed; there is no compatibility facade. Individual operation contracts, public package subpaths, HTTP contracts and persistence semantics are preserved.
+The application composition API exposes only `createIam`. It returns the
+first-party `accounts`, `authentication` and `administration` capabilities
+through the public `AccountsApplication`, `AuthenticationApplication` and
+`AdministrationApplication` interfaces. `IamApplication` also provides
+`clientAdministration` and `delegatedAuthorization`.
+First-party consumers call capabilities such as `iam.authentication.signIn`
+and `iam.accounts.requestRecovery`. The `createIamSecurity`,
+`IamSecurityApplication` and `IamSecurityDependencies` composition exports
+were removed when the first-party capabilities were introduced.
 
 Direct construction of administration use cases now requires an explicit `AdministratorAuthorizer`. Account-administration operations that only used the user repository for authorization receive this authorizer instead; session-administration operations retain their repository and receive the authorizer separately. `createIam` shares one instance across account and configuration administration. Constructors do not construct a fallback authorizer.
 
@@ -196,6 +218,8 @@ IAM application exports `createIamSecurityEvent` and its closed
 Aggregate facts use `toIamIntegrationEvent` with explicit payload projections.
 Session-started's only current integration version is v2; other existing topics
 retain v1. Incompatible versions are rejected before consumer effects.
+[Delegated authorization facts](iam-events-reliability.md#delegated-authorization-facts)
+also enter the shared Outbox as versioned IAM application projections.
 
 These source-contract replacements have no compatibility facade. Schemas include
 claim tokens at creation; the selected fresh-database target requires no upgrade
