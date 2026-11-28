@@ -8,8 +8,9 @@
 
 > Subsequent applicability: [Cross-context compliance](cross-context-compliance.md)
 > records later authorization, Audit privacy/acceptance and loss-policy corrections.
-> The limitations below describe Work #60's bounded integration, not a claim that
-> those later corrections are absent. Its validation record remains historical.
+> The [delegated authorization facts](#delegated-authorization-facts) section
+> records the integrated Work #215 extension. Work #60's limitations and
+> validation record describe its historical scope.
 
 ## Authority and context
 
@@ -60,6 +61,30 @@ HTTP Audit metadata contains route templates, never concrete path parameters.
 Source-contract replacements have no legacy facade. The maintainer explicitly
 selected a fresh database target; no historic event/data migration or replay
 compatibility is included. Future Audit retention is unchanged.
+
+## Delegated authorization facts
+
+IAM uses the existing Outbox for five version 1 facts.
+
+- `iam.delegated-client-changed`
+- `iam.delegated-grant-created`
+- `iam.delegated-grant-extended`
+- `iam.delegated-permission-withdrawn`
+- `iam.delegated-grants-revoked`
+
+Each fact commits with the corresponding IAM mutation. A revocation that
+changes grants emits one grouped fact per affected account and operation.
+Audit and Notifications validate the version and the subscribed fact's
+envelope, attribution and payload before creating effects. IAM authority takes
+effect at the mutation commit, independently of the consumers.
+
+Notifications uses the existing atomic consumption snapshot for the subscribed
+grant facts. For grouped revocations, it also records an operation-and-account
+key in the same transaction as event consumption and any notification or
+delivery rows. A replay cannot create another delivery or recalculate its
+destination from newer account data. See
+[Cross-context compliance](cross-context-compliance.md#delegated-authorization-evidence-and-delivery)
+for the consumer policies and erasure interaction.
 
 ## Atomic Notifications consumption
 

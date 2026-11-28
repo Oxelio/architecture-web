@@ -35,11 +35,16 @@ flowchart LR
 
 ## IAM capabilities
 
-- `accounts`: registration, identities, verification, passwords, recovery, export and deletion;
-- `authentication`: sign-in, MFA, reauthentication, session issuance, resolution and management;
-- `access-administration`: account administration and security-configuration administration.
+- `accounts` handles registration, identities, verification, passwords, recovery, export and deletion.
+- `authentication` handles sign-in, MFA, reauthentication, session issuance, resolution and management.
+- `access-administration` handles account administration and security-configuration administration.
+- `delegated-authorization` handles approved client administration, consent, connected applications and final operation admission.
 
-The `IamApplication` contract exposes `accounts`, `authentication` and `administration` capability interfaces, with 16, 13 and 12 operations respectively. `administration` represents the existing `access-administration` capability. All operations retain their individual input, output and expected-failure contracts.
+The `IamApplication` contract exposes `accounts`, `authentication`,
+`administration`, `clientAdministration` and `delegatedAuthorization`.
+The `administration` interface represents the `access-administration`
+capability. Each operation owns its input, output and expected-failure
+contract.
 
 Application-owned ports live near their capabilities. Shared aggregate command/query repositories and PostgreSQL transaction contracts remain explicit. There is no generic IAM `application/services` directory or API `SecurityService`.
 
@@ -47,7 +52,7 @@ Pure password requirements, policy selection and lifecycle predicates belong to 
 
 ## Aggregate and consistency boundaries
 
-IAM has five existing aggregate roots:
+The first-party account and authentication model has five aggregate roots:
 
 - `UserEntity`: account status, role and session version;
 - `LoginIdentityEntity`: account lookup identifiers and verification state;
@@ -56,6 +61,11 @@ IAM has five existing aggregate roots:
 - `SessionEntity`: session lifecycle in Redis.
 
 They reference each other by identifier. [ADR-0004](decisions/0004-aggregates-and-consistency.md), [ADR-0005](decisions/0005-domain-events-messaging.md), and [ADR-0006](decisions/0006-iam-account-identities-and-authenticators.md) explain these boundaries.
+
+IAM also owns the `ClientApplication` policy and `AuthorizationGrant`
+lifecycle. A grant binds an account and approved client to a protected resource.
+The provider's credential families depend on that IAM grant through the
+transaction boundary described in [IAM security](iam-security.md#delegated-authorization).
 
 PostgreSQL transactions coordinate account, authenticator, identity, recovery, MFA and operation-specific state. Recovery, MFA, configuration, export and deletion adapters provide explicit atomic capabilities rather than exposing Kysely to application code. Their durable events are appended to the transaction's outbox.
 
@@ -73,6 +83,24 @@ reject unsupported subscribed versions. See the bounded
 [event reliability design](iam-events-reliability.md) for contracts and remaining
 consistency limits and the
 [affected-user eligibility design](delivery-eligibility-after-account-erasure.md).
+
+## Delegated OAuth boundary
+
+[ADR-0012](decisions/0012-oauth-authorization-server-integration-and-grant-authority.md)
+is implemented by an embedded OAuth adapter in the Fastify API.
+[API composition](../../apps/api/src/composition-root/application.module.ts)
+supplies the same resource catalog to IAM and the adapter. The Web renders the
+consent page and follows a validated first-party sign-in continuation.
+[Nginx routes](../../apps/web/nginx.conf) send the consent decision API and OAuth
+protocol requests to Fastify. First-party client administration and
+connected-application management use the IAM HTTP API.
+
+Issuer routes are registered when a valid `DELEGATED_OAUTH_CONFIG` is supplied.
+The normal API entry point supplies an empty protected-resource catalog. The
+[manual validation harness](../guides/manual-oauth-validation.md) provides a
+synthetic resource through its isolated composition. Production resource
+exposure and its accepted activation prerequisites remain with
+[Work #214](https://github.com/Oxelio/architecture-web/issues/214).
 
 ## Verification limits
 

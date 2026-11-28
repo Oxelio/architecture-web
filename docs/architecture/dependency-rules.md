@@ -21,10 +21,13 @@ flowchart TD
     NotificationsDomain --> Foundation
     Infra[iam adapters] --> App
     Infra --> Domain
+    OAuth[API-local OAuth adapter] --> App
+    OAuth --> Domain
     MessagingInfra[messaging adapters] --> MessagingApp
     AuditInfra[audit adapters] --> AuditApp
     NotificationsInfra[notifications adapters] --> NotificationsApp
     Composition[apps/api/composition-root] --> Infra
+    Composition --> OAuth
     Composition --> App
     Composition --> AuditInfra
     Composition --> AuditApp
@@ -50,11 +53,21 @@ own `src/` directories.
 | Notifications application                    | Notifications domain, Messaging, local ports     | adapters, Kysely, HTTP, UI                  |
 | IAM infrastructure                           | public IAM exports, targeted technology          | private core internals, apps                |
 | Messaging/Audit/Notifications infrastructure | public core exports, targeted technology         | private internals, apps                     |
-| API outside composition                      | application contracts, Fastify, API helpers      | domain internals, concrete adapters         |
-| API composition root                         | application and concrete adapters                | —                                           |
+| Ordinary API transport                       | application contracts, Fastify, API helpers      | domain internals, concrete adapters         |
+| API-local IAM OAuth adapter                  | IAM exports and persistence, Fastify, provider   | private context internals                   |
+| API composition and route assembly           | application and concrete adapters                | —                                           |
 | Web                                          | UI code and HTTP contract                        | business and infrastructure packages        |
 
 IAM security routes follow the same boundary as other IAM transport. Node cryptography, mail, archives and cross-context bridges live under `apps/api/src/adapters`; concrete composition lives under `composition-root`.
+
+The OAuth bridge lives in [API IAM adapters](../../apps/api/src/adapters/iam).
+For a mutating protocol request, provider persistence and IAM authority share
+that request's transaction. The bridge uses the public delegated authorization
+contracts. The IAM domain and application **MUST NOT** depend on provider or
+transport types.
+The API composition root and server route assembly select the adapter.
+The first-party client administration and connected-application routes depend
+on `IamApplication`. Web consumes transport projections over HTTP.
 
 ## Direct answers
 
