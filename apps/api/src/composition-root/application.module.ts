@@ -20,6 +20,7 @@ import type {
   PublishedConfigurationReader,
   SecurityEventRecorder,
 } from "@architecture/iam/application";
+import type { ProtectedResource } from "@architecture/iam/domain";
 import { NodemailerEmailSenderAdapter } from "@architecture/iam-email-nodemailer";
 import {
   type IamDatabase,
@@ -74,7 +75,9 @@ export interface ApplicationModule {
   dispose(): Promise<void>;
 }
 
-export async function buildApplicationModule(): Promise<ApplicationModule> {
+export async function buildApplicationModule(
+  delegatedResources: readonly ProtectedResource[] = [],
+): Promise<ApplicationModule> {
   const config = loadConfig();
   const webOrigin = new URL(process.env["WEB_ORIGIN"] ?? config.smtp.verifyUrl)
     .origin;
@@ -121,6 +124,7 @@ export async function buildApplicationModule(): Promise<ApplicationModule> {
         recoveryUrl: config.smtp.recoveryUrl,
         deletionCancellationUrl: config.smtp.deletionCancellationUrl,
         oauth,
+        delegatedResources,
       },
     );
     const deliveries: NotificationDelivery[] = [

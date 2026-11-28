@@ -35,6 +35,7 @@ export default defineConfig({
       allowExternal: true,
       include: [
         "src/**/*.ts",
+        "test/manual-oauth/**/*.ts",
         "../../packages/adapters/audit/persistence-kysely/src/**/*.ts",
         "../../packages/adapters/iam/persistence-kysely/src/**/*.ts",
         "../../packages/adapters/notifications/persistence-kysely/src/**/*.ts",

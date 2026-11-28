@@ -29,7 +29,11 @@ import { errorHandler } from "./types/error-handler.js";
 
 const apiVersion = "v1";
 
-export async function buildServer() {
+export async function buildServer(
+  createModule: () => ReturnType<
+    typeof buildApplicationModule
+  > = buildApplicationModule,
+) {
   const app = Fastify({
     ...httpLoggingOptions(),
     trustProxy: process.env["TRUST_PROXY"] === "true",
@@ -68,7 +72,7 @@ export async function buildServer() {
   // =========================
   // Composition Root (DI)
   // =========================
-  const container = await buildApplicationModule();
+  const container = await createModule();
 
   app.addHook("onClose", async () => {
     await container.dispose();

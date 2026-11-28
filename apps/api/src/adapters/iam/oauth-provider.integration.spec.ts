@@ -12,7 +12,6 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { SecurityEventRecorder } from "@architecture/iam/application";
 import {
   ClientApplication,
-  type ProtectedResource,
   SessionEntity,
   UserIdentifierValueObject,
 } from "@architecture/iam/domain";
@@ -39,6 +38,10 @@ import { authPlugin } from "#app/auth";
 import { getAllMigrations } from "#app/scripts/migrations.provider";
 import type { OAuthOptions } from "#config/oauth.config";
 
+/* eslint-disable no-restricted-imports -- Share the test-only fixture without adding a runtime package import. */
+import { buildManualOAuthClient } from "../../../test/manual-oauth/client.js";
+import resource from "../../../test/manual-oauth/resource.json" with { type: "json" };
+/* eslint-enable no-restricted-imports */
 import { buildOAuthRoutes } from "./oauth.routes.js";
 import { createOAuthProvider, type OAuthProvider } from "./oauth-provider.js";
 
@@ -46,14 +49,6 @@ const databaseUrl = process.env["IAM_INTEGRATION_DATABASE_URL"];
 const redisUrl = process.env["IAM_INTEGRATION_REDIS_URL"];
 const issuer = "http://127.0.0.1";
 const redirect = "https://client.example.test/callback";
-const resource: ProtectedResource = {
-  id: "synthetic-account",
-  uri: "https://resource.example.test/account",
-  permissions: [
-    { code: "read", description: "Read" },
-    { code: "write", description: "Write" },
-  ],
-};
 const signingKey = generateKeyPairSync("ec", {
   namedCurve: "P-256",
 }).privateKey.export({ format: "jwk" });
@@ -348,8 +343,12 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       );
     }
 
-    async function prompt(clientId: string, user: ReturnType<typeof browser>) {
-      const first = await user.request(authorization(clientId));
+    async function prompt(
+      clientId: string,
+      user: ReturnType<typeof browser>,
+      url = authorization(clientId),
+    ) {
+      const first = await user.request(url);
       expect(first.status).toBe(303);
       expect(location(first)).toMatch(/^\/oauth\/consent\//u);
       const login = await user.request(location(first), { confirm: true });
@@ -358,6 +357,106 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       expect(location(resume)).toMatch(/^\/oauth\/consent\//u);
       return location(resume);
     }
+
+    it("runs the manual client with real PKCE, selective consent, separate families and synchronous revocation", async () => {
+      const { accountId, client, sid } = await fixture();
+      const publicId = client.state.publicId;
+      const { origin, host } = new URL(redirect);
+      const manual = await buildManualOAuthClient({
+        origin,
+        issuer,
+        resource,
+        async admit(input) {
+          return (await runtime.oauth.admit(input)) !== undefined;
+        },
+        fetch: (input, init) =>
+          fetch(runtime.address + new URL(String(input)).pathname, init),
+      });
+      hosts.push(manual);
+      const first = await manual.inject({ url: "/", headers: { host } });
+      const cookie =
+        first.headers["set-cookie"]?.toString().split(";")[0] ?? "";
+      const user = browser(sid.value);
+      const show = () => manual.inject({ url: "/", headers: { host, cookie } });
+      const post = (url: string, data: Record<string, string>) =>
+        manual.inject({
+          method: "POST",
+          url,
+          headers: {
+            host,
+            cookie,
+            origin,
+            "content-type": "application/x-www-form-urlencoded",
+          },
+          payload: new URLSearchParams(data).toString(),
+        });
+
+      async function authorize(name: string, selected: string[]) {
+        const started = await post("/authorize", {
+          clientId: publicId,
+          scope: "read write",
+          slot: name,
+        });
+        const request = String(started.headers.location);
+        expect(new URL(request).searchParams.get("code_challenge_method")).toBe(
+          "S256",
+        );
+        const consentPath = await prompt(publicId, user, request);
+        const accepted = await user.request(consentPath, { selected });
+        const resumed = await user.request(await continuation(accepted));
+        const returned = new URL(location(resumed));
+        const callbackPath = returned.pathname + returned.search;
+        const other = await manual.inject({ url: "/", headers: { host } });
+        const otherCookie =
+          other.headers["set-cookie"]?.toString().split(";")[0] ?? "";
+        await manual.inject({
+          url: callbackPath,
+          headers: { host, cookie: otherCookie },
+        });
+        const otherPage = await manual.inject({
+          url: "/",
+          headers: { host, cookie: otherCookie },
+        });
+        expect(otherPage.body).toContain("The callback does not match");
+        expect(otherPage.body).not.toContain("Issued scope");
+        await manual.inject({ url: callbackPath, headers: { host, cookie } });
+        const page = (await show()).body;
+        expect(page).toContain(`Credentials saved in the ${name} slot.`);
+        expect(page).not.toContain(returned.searchParams.get("code") ?? "");
+      }
+
+      await authorize("old", ["read"]);
+      await post("/admit", { slot: "old", permission: "write" });
+      expect((await show()).body).toContain(
+        "Write admission denied for the old slot.",
+      );
+      await post("/admit", { slot: "old", permission: "read" });
+      expect((await show()).body).toContain(
+        "Read admission allowed for the old slot.",
+      );
+      await post("/refresh", { slot: "old" });
+      expect((await show()).body).toContain(
+        "Credentials saved in the old slot.",
+      );
+      await authorize("new", ["read", "write"]);
+      await post("/admit", { slot: "new", permission: "write" });
+      expect((await show()).body).toContain(
+        "Write admission allowed for the new slot.",
+      );
+      await store.write(accountId, (writer) =>
+        writer.revokeAccountGrants(accountId),
+      );
+      for (const name of ["old", "new"]) {
+        await post("/admit", { slot: name, permission: "read" });
+        expect((await show()).body).toContain(
+          `Read admission denied for the ${name} slot.`,
+        );
+        await post("/refresh", { slot: name });
+        expect((await show()).body).toContain(
+          "The authorization service refused the credential request.",
+        );
+      }
+    });
 
     async function approve(
       user: ReturnType<typeof browser>,

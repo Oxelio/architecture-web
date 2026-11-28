@@ -1,0 +1,8 @@
+{
+  "id": "synthetic-account",
+  "uri": "https://resource.example.test/account",
+  "permissions": [
+    { "code": "read", "description": "Read" },
+    { "code": "write", "description": "Write" }
+  ]
+}
