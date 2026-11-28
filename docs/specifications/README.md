@@ -36,6 +36,7 @@ validation evidence are reviewed together.
 | [SF-DELEGATED-AUTHORIZATION-001](SF-DELEGATED-AUTHORIZATION-001.md) | Approved       | Third-party application authorization                        |
 | [SF-EMAIL-VERIFICATION-001](SF-EMAIL-VERIFICATION-001.md)           | Approved       | Explicit user confirmation for email verification            |
 | [SF-MFA-001](SF-MFA-001.md)                                         | Approved       | Multifactor authentication with an authenticator application |
+| [SF-MCP-001](SF-MCP-001.md)                                         | Approved       | Private account self-service through approved MCP clients    |
 | [SF-NOTIFICATIONS-001](SF-NOTIFICATIONS-001.md)                     | Approved       | Notification center and multichannel delivery                |
 | [SF-SECURITY-AUDIT-001](SF-SECURITY-AUDIT-001.md)                   | Approved       | Security event audit trail                                   |
 | [SF-SECURITY-CONFIG-001](SF-SECURITY-CONFIG-001.md)                 | Approved       | Dynamic security feature and policy configuration            |
