@@ -234,27 +234,18 @@ export function delegatedAuthorizationApplication({
           if (!(await reader.eligibleAccount(accountId))) {
             return Result.failure(Errors.ineligibleAccount);
           }
-          const grants = await reader.grants(accountId);
-          const projections = await grants.reduce(
-            async (previous, { state }) => {
-              const entries = await previous;
-              const client = await reader.client(state.clientId);
-              if (!client) {
-                throw new Error("Authorization grant has no client");
-              }
-              entries.push({
-                id: state.id,
-                clientId: state.clientId,
-                applicationName: client.state.displayName,
-                resourceId: state.resourceId,
-                permissions: state.permissions.map(({ code }) => code),
-                ...authority.describeGrant(client, state.resourceId),
-                authorizedAt: state.authorizedAt,
-                revokedAt: state.revokedAt,
-              });
-              return entries;
-            },
-            Promise.resolve<ConnectedAuthorization[]>([]),
+          const grants = await reader.currentGrants(accountId);
+          const projections = grants.map(
+            ({ grant: { state }, client }): ConnectedAuthorization => ({
+              id: state.id,
+              applicationId: client.state.publicId,
+              applicationName: client.state.displayName,
+              resourceId: state.resourceId,
+              permissions: state.permissions.map(({ code }) => code),
+              ...authority.describeGrant(client, state.resourceId),
+              authorizedAt: state.authorizedAt,
+              status: "active",
+            }),
           );
           return Result.success(projections);
         }),

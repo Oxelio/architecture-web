@@ -52,7 +52,7 @@ function fixture() {
         : undefined,
     ),
     activeGrant: vi.fn(async () => stored),
-    grants: vi.fn(async () => [stored]),
+    currentGrants: vi.fn(async () => [{ grant: stored, client }]),
     freshness: vi.fn(async () => ({ accountEpoch: "0", tupleEpoch: "0" })),
     saveClient: vi.fn(),
     saveGrant: vi.fn(async (grant) => {
@@ -128,17 +128,21 @@ it("rejects unsupported requests and projects only the owning account's safe gra
     value: [
       {
         id: f.initialGrant.state.id,
-        clientId: f.request.clientId,
+        applicationId: "client",
         applicationName: "Synthetic client",
         resourceId: resource.id,
         permissions: ["read", "write"],
         requiredPermissions: ["read"],
         permissionDescriptions: resource.permissions,
         authorizedAt: f.initialGrant.state.authorizedAt,
-        revokedAt: null,
+        status: "active",
       },
     ],
   });
+  expect(f.writer.currentGrants).toHaveBeenCalledExactlyOnceWith(
+    f.request.accountId,
+  );
+  expect(f.writer.client).toHaveBeenCalledTimes(1);
 });
 
 it("withdraws and revokes only for the owner and invalidates consent once per actual mutation", async () => {

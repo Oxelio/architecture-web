@@ -211,7 +211,7 @@ describe.skipIf(!databaseUrl)(
         false,
       );
       await expect(
-        store.read((reader) => reader.grants(otherAccountId)),
+        store.read((reader) => reader.currentGrants(otherAccountId)),
       ).resolves.toEqual([]);
       await expect(
         store.write(accountId, (writer) =>
@@ -315,7 +315,7 @@ describe.skipIf(!databaseUrl)(
       );
       expect((await finalize(afterEpoch, ["read"])).success).toBe(false);
       await expect(
-        store.read((reader) => reader.grants(accountId)),
+        store.read((reader) => reader.currentGrants(accountId)),
       ).resolves.toEqual([]);
     });
 
@@ -339,7 +339,7 @@ describe.skipIf(!databaseUrl)(
         }),
       ).rejects.toMatchObject({ code: "23505" });
       await expect(
-        store.read((reader) => reader.grants(accountId)),
+        store.read((reader) => reader.currentGrants(accountId)),
       ).resolves.toEqual([]);
     });
 

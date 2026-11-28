@@ -184,6 +184,7 @@ describe("delegated authorization pages", () => {
     phase: "consent",
     accountLabel: "member@example.invalid",
     applicationName: "Calendar application",
+    applicationId: "calendar-client-a",
     resourceUri: "https://resource.example.test/calendar",
     required: [{ code: "read", description: "Read calendar" }],
     optional: [{ code: "write", description: "Edit calendar" }],
@@ -203,6 +204,9 @@ describe("delegated authorization pages", () => {
       );
       expect(container.textContent).toContain(prompt.accountLabel);
       expect(container.textContent).toContain(prompt.applicationName);
+      expect(container.textContent).toContain(
+        "Public application ID: calendar-client-a",
+      );
       expect(container.textContent).toContain(prompt.resourceUri);
       expect(element<HTMLInputElement>('input[type="checkbox"]').checked).toBe(
         false,
@@ -255,7 +259,9 @@ describe("delegated authorization pages", () => {
   it("requires confirmation before withdrawing permissions or revoking a connected application", async () => {
     const grant = {
       id: "account-owned-grant",
+      applicationId: "calendar-client-a",
       applicationName: "Calendar application",
+      status: "active",
       resourceId: "calendar",
       authorizedAt: "2026-01-01T00:00:00Z",
       permissions: [
@@ -299,6 +305,36 @@ describe("delegated authorization pages", () => {
       expect(container.textContent).toContain("No connected applications."),
     );
     expect(fetchApi.mock.calls[3]?.[0]).toMatch(/\/connected-applications$/u);
+  });
+
+  it("shows the stable public ID and active status for connected applications with the same name", async () => {
+    const grants = ["calendar-client-a", "calendar-client-b"].map(
+      (applicationId) => ({
+        id: `grant-${applicationId}`,
+        applicationId,
+        applicationName: "Calendar application",
+        resourceId: "calendar",
+        authorizedAt: "2026-01-01T00:00:00Z",
+        status: "active",
+        permissions: [
+          { code: "read", description: "Read calendar", required: true },
+        ],
+      }),
+    );
+    fetchApi.mockResolvedValueOnce(Response.json({ data: grants }));
+    await render(<ConnectedApplications userId={user.userId} />);
+    await vi.waitFor(() =>
+      expect(container.querySelectorAll("article")).toHaveLength(2),
+    );
+    for (const [index, card] of Array.from(
+      container.querySelectorAll("article"),
+    ).entries()) {
+      expect(card.textContent).toContain("Calendar application");
+      expect(card.textContent).toContain(
+        `Public application ID: ${grants[index]?.applicationId}`,
+      );
+      expect(card.textContent).toContain("Active authorization");
+    }
   });
 });
 

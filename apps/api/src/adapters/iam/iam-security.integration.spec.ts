@@ -44,7 +44,7 @@ import { RedisSessionAdapter } from "@architecture/iam-session-redis";
 import { KyselyOutboxWriterAdapter } from "@architecture/messaging-persistence-kysely";
 import Fastify from "fastify";
 import { Redis } from "ioredis";
-import { Kysely, PostgresDialect, sql } from "kysely";
+import { Kysely, PostgresDialect, sql, type Transaction } from "kysely";
 import { Migrator } from "kysely/migration";
 import { Pool } from "pg";
 import {
@@ -62,6 +62,7 @@ import { authPlugin } from "#app/auth";
 import { getAllMigrations } from "#app/scripts/migrations.provider";
 import type { AppDatabase } from "#composition-root/database.module";
 import { buildIamModule } from "#composition-root/iam.module";
+import { registerHttpAudit } from "#helpers/register-http-audit";
 import { buildClientAdministrationRoutes } from "#iam/routes/client-administration.routes";
 import { buildConnectedApplicationsRoutes } from "#iam/routes/connected-applications.routes";
 import { buildIamRoutes } from "#iam/routes/index";
@@ -91,6 +92,7 @@ describe.skipIf(!enabled)("IAM PostgreSQL/Redis security boundaries", () => {
     redis: Redis,
     admin: Pool;
   let module: Awaited<ReturnType<typeof buildIamModule>>;
+  let connectedQueries: string[] | undefined;
   const schema = `iam_test_${randomUUID().replaceAll("-", "")}`,
     usersCreated: string[] = [];
   const tokens = new NodeSecurityTokensAdapter(),
@@ -282,6 +284,11 @@ describe.skipIf(!enabled)("IAM PostgreSQL/Redis security boundaries", () => {
     admin = new Pool({ connectionString: databaseUrl });
     await admin.query(`create schema "${schema}"`);
     db = new Kysely<AppDatabase>({
+      log(event) {
+        if (event.level === "query") {
+          connectedQueries?.push(event.query.sql);
+        }
+      },
       dialect: new PostgresDialect({
         pool: new Pool({
           connectionString: databaseUrl,
@@ -400,11 +407,12 @@ describe.skipIf(!enabled)("IAM PostgreSQL/Redis security boundaries", () => {
     return { user, authenticator, users, identities, passwords };
   }
 
-  async function seedDelegation(user: UserEntity, permissions = ["read"]) {
-    const registered = ClientApplication.register(
-      randomUUID(),
-      "Synthetic client",
-    );
+  async function seedDelegation(
+    user: UserEntity,
+    permissions = ["read"],
+    publicId = randomUUID(),
+  ) {
+    const registered = ClientApplication.register(publicId, "Synthetic client");
     if (!registered.success) {
       throw new Error(registered.error.code);
     }
@@ -708,17 +716,19 @@ describe.skipIf(!enabled)("IAM PostgreSQL/Redis security boundaries", () => {
       expect(recorded).not.toContain(secret);
     }
   });
-  it("lists, restricts and revokes only the authenticated account's connected applications", async () => {
-    const { user } = await account();
-    const other = (await account()).user;
-    const grant = await seedDelegation(user, ["read", "write"]);
-    const second = await seedDelegation(user);
-    const otherGrant = await seedDelegation(other);
+  const connectedOrigin = "https://web.example.test";
+  const connectedPath = "/iam/me/connected-applications";
+
+  async function connectedApplicationsApi(user: UserEntity) {
     const session = await oldSession(user);
-    const origin = "https://web.example.test";
-    const headers = { origin, cookie: `sid=${session.identifier.value}` };
-    const path = "/me/connected-applications";
+    const headers = {
+      origin: connectedOrigin,
+      cookie: `sid=${session.identifier.value}`,
+    };
     const app = Fastify({ logger: false });
+    const record = vi.fn();
+    app.setErrorHandler(errorHandler);
+    registerHttpAudit(app, { record });
     await app.register(authPlugin, {
       sessionCookieName: "sid",
       resolveSession: module.iam.authentication.resolveSession,
@@ -726,18 +736,81 @@ describe.skipIf(!enabled)("IAM PostgreSQL/Redis security boundaries", () => {
     await app.register(
       buildConnectedApplicationsRoutes(
         module.iam.delegatedAuthorization,
-        origin,
+        connectedOrigin,
       ),
+      { prefix: "/iam" },
     );
+    return { app, headers, session, record };
+  }
+
+  async function whileTransactionHolds(
+    lock: (trx: Transaction<AppDatabase>) => Promise<unknown>,
+    verify: () => Promise<void>,
+  ) {
+    const held = Promise.withResolvers<undefined>();
+    const release = Promise.withResolvers<undefined>();
+    const blocker = db.transaction().execute(async (trx) => {
+      await lock(trx);
+      held.resolve(undefined);
+      await release.promise;
+    });
+    try {
+      await Promise.race([held.promise, blocker]);
+      await verify();
+    } finally {
+      release.resolve(undefined);
+      await blocker;
+    }
+  }
+
+  it("uses one owner-scoped current-grant query, distinguishes same-name clients and preserves public identity after renaming", async () => {
+    const { user } = await account();
+    const other = (await account()).user;
+    const firstPublicId = randomUUID();
+    const secondPublicId = randomUUID();
+    const grant = await seedDelegation(user, ["read", "write"], firstPublicId);
+    const second = await seedDelegation(user, ["read"], secondPublicId);
+    const otherGrant = await seedDelegation(other);
+    const { app, headers, session, record } =
+      await connectedApplicationsApi(user);
+    const path = connectedPath;
     try {
       expect((await app.inject({ url: path })).statusCode).toBe(401);
+      const first = await db
+        .selectFrom("iam_delegated_grants")
+        .selectAll()
+        .where("id", "=", grant)
+        .executeTakeFirstOrThrow();
+      await db
+        .insertInto("iam_delegated_grants")
+        .values(
+          Array.from({ length: 24 }, () => ({
+            ...first,
+            id: randomUUID(),
+            permissions: JSON.stringify(first.permissions),
+            revoked_at: new Date(),
+          })),
+        )
+        .execute();
+      connectedQueries = [];
       const connected = await app.inject({ url: path, headers });
+      const reads = connectedQueries.filter((query) =>
+        query.includes("iam_delegated_"),
+      );
+      connectedQueries = undefined;
+      expect(reads).toEqual([
+        expect.stringMatching(
+          /inner join "iam_delegated_clients".*"grant"\."revoked_at" is null/u,
+        ),
+      ]);
       expect(connected.statusCode).toBe(200);
       expect(connected.json().data).toEqual(
         expect.arrayContaining([
           {
             id: grant,
+            applicationId: firstPublicId,
             applicationName: "Synthetic client",
+            status: "active",
             resourceId: clientResource.id,
             authorizedAt: expect.any(String),
             permissions: [
@@ -748,8 +821,42 @@ describe.skipIf(!enabled)("IAM PostgreSQL/Redis security boundaries", () => {
         ]),
       );
       expect(connected.json().data).toHaveLength(2);
+      expect(connected.json().data).toContainEqual(
+        expect.objectContaining({
+          id: second,
+          applicationId: secondPublicId,
+          applicationName: "Synthetic client",
+          status: "active",
+        }),
+      );
       expect(connected.body).not.toContain(otherGrant);
       expect(connected.body).not.toContain(session.identifier.value);
+      expect(connected.body).not.toContain(first.client_id);
+      expect(connected.body).not.toContain(first.permissions[0]?.generation);
+      const archive = await new KyselyAccountExportAdapter(
+        iamDb,
+        outbox,
+      ).readData(user.identifier.value);
+      expect(
+        archive?.delegatedAuthorizations.filter(
+          ({ status }) => status === "revoked",
+        ),
+      ).toHaveLength(24);
+      await db
+        .updateTable("iam_delegated_clients")
+        .set({ display_name: "Renamed synthetic client", revision: 2 })
+        .where("id", "=", first.client_id)
+        .execute();
+      expect(
+        (await app.inject({ url: path, headers })).json().data,
+      ).toContainEqual(
+        expect.objectContaining({
+          id: grant,
+          applicationId: firstPublicId,
+          applicationName: "Renamed synthetic client",
+          status: "active",
+        }),
+      );
       const withdraw = `${path}/${grant}/permissions/write`;
       expect(
         (
@@ -769,6 +876,19 @@ describe.skipIf(!enabled)("IAM PostgreSQL/Redis security boundaries", () => {
           })
         ).statusCode,
       ).toBe(404);
+      expect(record).toHaveBeenCalledWith(
+        "iam.connected-applications.changed",
+        "denied",
+        expect.objectContaining({
+          actorId: user.identifier.value,
+          subjectId: user.identifier.value,
+        }),
+        expect.objectContaining({ statusCode: 404 }),
+      );
+      expect(JSON.stringify(record.mock.calls)).not.toContain(
+        session.identifier.value,
+      );
+      expect(JSON.stringify(record.mock.calls)).not.toContain(otherGrant);
       expect(
         (await app.inject({ method: "DELETE", url: withdraw, headers }))
           .statusCode,
@@ -793,6 +913,11 @@ describe.skipIf(!enabled)("IAM PostgreSQL/Redis security boundaries", () => {
       expect((await app.inject({ url: path, headers })).json()).toEqual({
         data: [],
       });
+      expect(
+        await module.iam.authentication.resolveSession.execute({
+          sessionId: session.identifier.value,
+        }),
+      ).toMatchObject({ success: true });
       const remaining = await db
         .selectFrom("iam_delegated_grants")
         .select("revoked_at")
@@ -800,8 +925,195 @@ describe.skipIf(!enabled)("IAM PostgreSQL/Redis security boundaries", () => {
         .executeTakeFirstOrThrow();
       expect(remaining.revoked_at).toBeNull();
     } finally {
+      connectedQueries = undefined;
       await app.close();
     }
+  });
+
+  it("times out connected-application reads and all final mutations behind the fence, then recovers", async () => {
+    const { user } = await account();
+    const grantId = await seedDelegation(user, ["read", "write"]);
+    const { app, headers, record } = await connectedApplicationsApi(user);
+    const target = `${connectedPath}/${grantId}`;
+    try {
+      await whileTransactionHolds(
+        (trx) => sql`select pg_advisory_xact_lock(728194002)`.execute(trx),
+        async () => {
+          const results = await Promise.all([
+            app.inject({ url: connectedPath, headers }),
+            app.inject({ method: "DELETE", url: target, headers }),
+            app.inject({
+              method: "DELETE",
+              url: `${target}/permissions/write`,
+              headers,
+            }),
+            app.inject({ method: "DELETE", url: connectedPath, headers }),
+          ]);
+          for (const response of results) {
+            expect(response.statusCode).toBe(500);
+            expect(response.json()).toEqual({
+              error: {
+                code: "internal.unexpected_error",
+                message: "Internal server error",
+              },
+            });
+          }
+        },
+      );
+      expect(await delegatedFacts(user)).toEqual([]);
+      expect(await delegatedEpoch(user)).toBeUndefined();
+      expect(record.mock.calls.map(([, outcome]) => outcome)).toEqual(
+        Array.from({ length: 4 }, () => "technical_failure"),
+      );
+      const after = await app.inject({ url: connectedPath, headers });
+      expect(after.json().data).toEqual([
+        expect.objectContaining({
+          id: grantId,
+          status: "active",
+          permissions: [
+            { code: "read", description: "Read", required: true },
+            { code: "write", description: "Write", required: false },
+          ],
+        }),
+      ]);
+      expect(
+        (await app.inject({ method: "DELETE", url: target, headers }))
+          .statusCode,
+      ).toBe(204);
+      await verifyDelegatedRevocation(user, grantId, "user_revocation");
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("bounds the account-row wait and withholds success when the revocation Outbox transaction fails at commit", async () => {
+    const { user } = await account();
+    const grantId = await seedDelegation(user);
+    const { app, headers } = await connectedApplicationsApi(user);
+    const revoke = () =>
+      app.inject({ method: "DELETE", url: connectedPath, headers });
+    try {
+      await whileTransactionHolds(
+        (trx) =>
+          trx
+            .selectFrom("iam_users")
+            .select("id")
+            .where("id", "=", user.identifier.value)
+            .forUpdate()
+            .execute(),
+        async () => {
+          expect((await revoke()).statusCode).toBe(500);
+        },
+      );
+      await sql`
+        create function reject_connected_outbox_at_commit() returns trigger
+        language plpgsql as $$
+        begin
+          raise exception 'test deferred Outbox failure';
+        end
+        $$`.execute(db);
+      try {
+        await sql`
+          create constraint trigger reject_connected_outbox_at_commit
+          after insert on messaging_outbox deferrable initially deferred
+          for each row when (new.topic = 'iam.delegated-grants-revoked')
+          execute function reject_connected_outbox_at_commit()`.execute(db);
+        const result = await revoke();
+        expect(result.statusCode).toBe(500);
+        expect(result.json()).toMatchObject({
+          error: { code: "internal.unexpected_error" },
+        });
+        expect(result.body).not.toContain("test deferred Outbox failure");
+        expect(await delegatedFacts(user)).toEqual([]);
+        expect(await delegatedEpoch(user)).toBeUndefined();
+        expect(
+          (await app.inject({ url: connectedPath, headers })).json().data,
+        ).toEqual([expect.objectContaining({ id: grantId, status: "active" })]);
+      } finally {
+        await sql`drop trigger if exists reject_connected_outbox_at_commit on messaging_outbox`.execute(
+          db,
+        );
+        await sql`drop function reject_connected_outbox_at_commit()`.execute(
+          db,
+        );
+      }
+      expect((await revoke()).statusCode).toBe(204);
+      await verifyDelegatedRevocation(user, grantId, "user_revocation");
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("preserves delegated admission after ordinary Web sign-out, session expiration and individual session revocation", async () => {
+    const { user } = await account();
+    const accountId = user.identifier.value;
+    const grantId = await seedDelegation(user);
+    const row = await db
+      .selectFrom("iam_delegated_grants")
+      .selectAll()
+      .where("id", "=", grantId)
+      .executeTakeFirstOrThrow();
+    const authentication = module.iam.authentication;
+    const admission = () =>
+      module.iam.delegatedAuthorization.admit.execute({
+        credential: {
+          accountId,
+          grantId,
+          clientId: row.client_id,
+          resourceId: row.resource_id,
+          entitlements: row.permissions,
+        },
+        intendedResourceId: row.resource_id,
+        permission: "read",
+        scope: ["read"],
+      });
+    const signedOut = await oldSession(user);
+    const revoked = await oldSession(user);
+    const expired = await oldSession(user);
+    for (const session of [signedOut, revoked, expired]) {
+      expect(
+        await authentication.resolveSession.execute({
+          sessionId: session.identifier.value,
+        }),
+      ).toMatchObject({ success: true });
+    }
+    expect(
+      await authentication.signOut.execute({
+        sessionId: signedOut.identifier.value,
+      }),
+    ).toMatchObject({ success: true });
+    expect(
+      await authentication.resolveSession.execute({
+        sessionId: signedOut.identifier.value,
+      }),
+    ).toMatchObject({ success: false });
+    expect(await admission()).toEqual({ success: true, value: { accountId } });
+    expect(
+      await authentication.revokeCurrentUserSession.execute({
+        actorUserId: accountId,
+        sessionId: revoked.identifier.value,
+      }),
+    ).toMatchObject({ success: true });
+    expect(
+      await authentication.resolveSession.execute({
+        sessionId: revoked.identifier.value,
+      }),
+    ).toMatchObject({ success: false });
+    expect(await admission()).toEqual({ success: true, value: { accountId } });
+    const clock = vi
+      .spyOn(Date, "now")
+      .mockReturnValue(expired.expiresAt.getTime());
+    try {
+      expect(
+        await authentication.resolveSession.execute({
+          sessionId: expired.identifier.value,
+        }),
+      ).toMatchObject({ success: false });
+    } finally {
+      clock.mockRestore();
+    }
+    expect(await admission()).toEqual({ success: true, value: { accountId } });
+    expect(await delegatedFacts(user)).toEqual([]);
   });
 
   it("administers approved clients over first-party HTTP, revokes grants on disablement, and records only committed changes", async () => {

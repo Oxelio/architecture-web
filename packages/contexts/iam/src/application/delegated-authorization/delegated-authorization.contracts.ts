@@ -27,7 +27,12 @@ export interface DelegatedAuthorizationReader {
   activeGrant(
     target: AuthorizationTarget,
   ): Promise<AuthorizationGrant | undefined>;
-  grants(accountId: string): Promise<readonly AuthorizationGrant[]>;
+  currentGrants(accountId: string): Promise<
+    readonly {
+      readonly grant: AuthorizationGrant;
+      readonly client: ClientApplication;
+    }[]
+  >;
   freshness(
     target: AuthorizationTarget,
   ): Promise<Omit<ConsentFreshness, "clientRevision">>;
@@ -96,14 +101,14 @@ export interface DelegatedAdmissionInput {
 
 export interface ConnectedAuthorization {
   readonly id: string;
-  readonly clientId: string;
+  readonly applicationId: string;
   readonly applicationName: string;
   readonly resourceId: string;
   readonly permissions: readonly string[];
   readonly requiredPermissions: readonly string[];
   readonly permissionDescriptions: readonly ResourcePermission[];
   readonly authorizedAt: Date;
-  readonly revokedAt: Date | null;
+  readonly status: "active";
 }
 
 export const DelegatedAuthorizationErrors = {

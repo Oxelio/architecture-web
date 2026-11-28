@@ -75,6 +75,12 @@ export function ConnectedApplications({ userId }: { readonly userId: string }) {
         >
           <h3 className="font-semibold">{app.applicationName}</h3>
           <p className="break-all text-sm text-slate-300">
+            {t("delegatedConsent.applicationId", { id: app.applicationId })}
+          </p>
+          <p className="text-sm text-slate-300">
+            {t(`connectedApps.status.${app.status}`)}
+          </p>
+          <p className="break-all text-sm text-slate-300">
             {t("delegatedConsent.resource", { resource: app.resourceId })}
           </p>
           <p className="text-sm text-slate-300">

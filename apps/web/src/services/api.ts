@@ -233,9 +233,11 @@ const delegatedClientsPath = "/iam/admin/delegated-clients";
 
 export interface ConnectedApplication {
   id: string;
+  applicationId: string;
   applicationName: string;
   resourceId: string;
   authorizedAt: string;
+  status: "active";
   permissions: { code: string; description: string; required: boolean }[];
 }
 

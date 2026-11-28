@@ -37,6 +37,16 @@ import {
   reserveCriticalConfirmation,
 } from "./kysely-critical-configuration-confirmation.adapter.js";
 
+const delegatedRequestBudget = 6_000;
+
+function remainingTransactionTime(deadline: number): number {
+  const remaining = Math.floor(deadline - performance.now());
+  if (remaining <= 0) {
+    throw new Error("Delegated request deadline elapsed");
+  }
+  return remaining;
+}
+
 function toGrant(row: Selectable<IamDelegatedGrantTable>) {
   return AuthorizationGrant.rehydrate({
     id: row.id,
@@ -143,14 +153,31 @@ class KyselyDelegatedAuthorizationTransaction implements DelegatedAuthorizationW
     return row && toGrant(row);
   }
 
-  async grants(accountId: string) {
+  async currentGrants(accountId: string) {
     const rows = await this.db
-      .selectFrom("iam_delegated_grants")
-      .selectAll()
-      .where("account_id", "=", accountId)
-      .orderBy("id", "desc")
+      .selectFrom("iam_delegated_grants as grant")
+      .innerJoin(
+        "iam_delegated_clients as client",
+        "client.id",
+        "grant.client_id",
+      )
+      .selectAll("grant")
+      .select([
+        "client.public_id",
+        "client.display_name",
+        "client.redirect_uris",
+        "client.enabled",
+        "client.revision",
+        "client.policies",
+      ])
+      .where("grant.account_id", "=", accountId)
+      .where("grant.revoked_at", "is", null)
+      .orderBy("grant.id", "desc")
       .execute();
-    return rows.map(toGrant);
+    return rows.map((row) => ({
+      grant: toGrant(row),
+      client: toClient({ ...row, id: row.client_id }),
+    }));
   }
 
   async freshness(target: AuthorizationTarget) {
@@ -470,27 +497,22 @@ export class KyselyDelegatedAuthorizationAdapter
   read<T>(
     run: (reader: DelegatedAuthorizationReader) => Promise<T>,
   ): Promise<T> {
-    return this.db
-      .transaction()
-      .setIsolationLevel("read committed")
-      .setAccessMode("read only")
-      .execute(async (transaction) => {
-        await lockAdministrativeAccess(transaction, "shared");
-        return run(new KyselyDelegatedAuthorizationTransaction(transaction));
-      });
+    return this.boundedTransaction(
+      "shared",
+      performance.now() + delegatedRequestBudget,
+      (_transaction, reader) => run(reader),
+    );
   }
 
   write<T>(
     accountId: string | null,
     run: (writer: DelegatedAuthorizationWriter) => Promise<T>,
   ): Promise<T> {
-    return this.db
-      .transaction()
-      .setIsolationLevel("read committed")
-      .execute(async (transaction) => {
-        await lockAdministrativeAccess(transaction);
-        return run(await this.bindWriter(transaction, accountId));
-      });
+    return this.boundedTransaction(
+      "exclusive",
+      performance.now() + delegatedRequestBudget,
+      async (transaction) => run(await this.bindWriter(transaction, accountId)),
+    );
   }
 
   /** The protocol boundary already holds the administrative fence on this connection. */
@@ -526,23 +548,19 @@ export class KyselyDelegatedAuthorizationAdapter
       .setIsolationLevel("read committed")
       .setAccessMode(mode === "shared" ? "read only" : "read write")
       .execute(async (transaction) => {
-        const remaining = Math.floor(deadline - performance.now());
-        if (remaining <= 0) {
-          throw new Error("Delegated request deadline elapsed");
-        }
+        const remaining = remainingTransactionTime(deadline);
         await sql`select set_config('lock_timeout', ${String(Math.min(500, remaining))}, true),
           set_config('statement_timeout', ${String(Math.min(2_000, remaining))}, true),
           set_config('transaction_timeout', ${String(Math.min(4_000, remaining))}, true)`.execute(
           transaction,
         );
         await lockAdministrativeAccess(transaction, mode);
+        remainingTransactionTime(deadline);
         const result = await run(
           transaction,
           new KyselyDelegatedAuthorizationTransaction(transaction),
         );
-        if (performance.now() >= deadline) {
-          throw new Error("Delegated request deadline elapsed");
-        }
+        remainingTransactionTime(deadline);
         return result;
       });
   }

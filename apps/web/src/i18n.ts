@@ -25,6 +25,10 @@ const localizedCopy = {
   delegatedConsent: {
     title: ["Autoriser une application", "Authorize an application"],
     account: ["Compte connecté : {{account}}", "Signed in as {{account}}"],
+    applicationId: [
+      "Identifiant public : {{id}}",
+      "Public application ID: {{id}}",
+    ],
     resource: ["Ressource : {{resource}}", "Resource: {{resource}}"],
     required: ["Autorisations requises", "Required permissions"],
     optional: ["Autorisations facultatives", "Optional permissions"],
@@ -54,6 +58,9 @@ const localizedCopy = {
     ],
     saved: ["Accès mis à jour.", "Access updated."],
     since: ["Autorisation accordée le {{date}}", "Authorized on {{date}}"],
+    status: {
+      active: ["Autorisation active", "Active authorization"],
+    },
     required: ["Requise", "Required"],
     requiredConsequence: [
       "Pour retirer une autorisation requise, révoquez l’accès de l’application.",

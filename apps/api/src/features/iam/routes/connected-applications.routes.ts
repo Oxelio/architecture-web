@@ -31,6 +31,7 @@ function failure(
 function projectGrant(grant: ConnectedAuthorization) {
   return {
     id: grant.id,
+    applicationId: grant.applicationId,
     applicationName: grant.applicationName,
     resourceId: grant.resourceId,
     permissions: grant.permissions.map((code) => ({
@@ -41,6 +42,7 @@ function projectGrant(grant: ConnectedAuthorization) {
       required: grant.requiredPermissions.includes(code),
     })),
     authorizedAt: grant.authorizedAt.toISOString(),
+    status: grant.status,
   };
 }
 
@@ -67,6 +69,7 @@ export function buildConnectedApplicationsRoutes(
               data: Type.Array(
                 Type.Object({
                   id: grantId,
+                  applicationId: Type.String(),
                   applicationName: Type.String(),
                   resourceId: Type.String(),
                   permissions: Type.Array(
@@ -77,6 +80,7 @@ export function buildConnectedApplicationsRoutes(
                     }),
                   ),
                   authorizedAt: Type.String({ format: "date-time" }),
+                  status: Type.Literal("active"),
                 }),
               ),
             }),
@@ -95,11 +99,7 @@ export function buildConnectedApplicationsRoutes(
         if (!result.success) {
           return failure(reply, result.error.code);
         }
-        return reply.send({
-          data: result.value
-            .filter((grant) => !grant.revokedAt)
-            .map(projectGrant),
-        });
+        return reply.send({ data: result.value.map(projectGrant) });
       },
     );
 

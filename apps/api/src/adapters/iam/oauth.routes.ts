@@ -103,14 +103,19 @@ async function resolvePendingInteraction(
   if (response.destroyed) {
     throw new Error("OAuth request disconnected");
   }
-  if (uid !== details.uid || details.result) {
+  const publicClientId = details.params["client_id"];
+  if (
+    uid !== details.uid ||
+    details.result ||
+    typeof publicClientId !== "string"
+  ) {
     throw new errors.AccessDenied();
   }
   const existing = await oauth.artifacts.pending(details.cid);
   if (!existing || existing.decided) {
     throw new errors.AccessDenied();
   }
-  return { details, boundAccountId: existing.account_id };
+  return { details, publicClientId, boundAccountId: existing.account_id };
 }
 
 async function finishConsent(
@@ -123,7 +128,7 @@ async function finishConsent(
     selected: readonly string[] | undefined;
     sid: string | undefined;
     actorId: string;
-    publicClientId: unknown;
+    publicClientId: string;
   },
 ): Promise<Parameters<OAuthProvider["provider"]["interactionResult"]>[2]> {
   const spent = await tx.db
@@ -167,7 +172,7 @@ async function finishConsent(
     .execute();
   const grant = new oauth.provider.Grant({
     accountId: input.actorId,
-    clientId: String(input.publicClientId),
+    clientId: input.publicClientId,
   });
   grant.jti = grantId;
   const { resourceUri } = input.consent;
@@ -359,7 +364,7 @@ export function buildOAuthRoutes(
               if (actor) {
                 await tx.lock(actor.accountId);
               }
-              const { details, boundAccountId } =
+              const { details, publicClientId, boundAccountId } =
                 await resolvePendingInteraction(
                   oauth,
                   request.raw,
@@ -422,6 +427,7 @@ export function buildOAuthRoutes(
                   payload: {
                     phase: "consent",
                     accountLabel,
+                    applicationId: publicClientId,
                     applicationName,
                     resourceUri,
                     required,
@@ -440,7 +446,7 @@ export function buildOAuthRoutes(
                   "selected" in input.data ? input.data.selected : undefined,
                 sid,
                 actorId: actor.accountId,
-                publicClientId: details.params["client_id"],
+                publicClientId,
               });
               if ("error" in result) {
                 denial = rejectedConsent(input.data);

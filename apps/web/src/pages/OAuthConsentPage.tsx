@@ -12,6 +12,7 @@ type Prompt = { accountLabel: string | null } & (
   | { phase: "login" }
   | {
       phase: "consent";
+      applicationId: string;
       applicationName: string;
       resourceUri: string;
       required: Permission[];
@@ -123,6 +124,11 @@ function ConsentInteraction({ uid }: { readonly uid: string }) {
         >
           <div>
             <h3 className="text-lg font-semibold">{consent.applicationName}</h3>
+            <p className="break-all text-sm text-slate-300">
+              {t("delegatedConsent.applicationId", {
+                id: consent.applicationId,
+              })}
+            </p>
             <p className="break-all text-sm text-slate-300">
               {t("delegatedConsent.resource", {
                 resource: consent.resourceUri,

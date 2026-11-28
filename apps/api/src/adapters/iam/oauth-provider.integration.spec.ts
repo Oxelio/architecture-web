@@ -514,6 +514,152 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       }
     });
 
+    it("distinguishes same-name clients on consent, preserves public identity after renaming and requires consent to mandatory permissions", async () => {
+      const { accountId, sid, client } = await fixture();
+      const other = (await fixture()).client;
+      const user = browser(sid.value);
+      const requested = authorization(client.state.publicId);
+      expect(
+        (await user.request(requested + "&required_permissions=write")).status,
+      ).toBe(400);
+      const unsupported = new URL(requested, issuer);
+      unsupported.searchParams.set("scope", "read write unknown");
+      const invalidScope = await user.request(
+        unsupported.pathname + unsupported.search,
+      );
+      expect(invalidScope.status).toBe(303);
+      const scopeError = new URL(location(invalidScope));
+      expect(scopeError.origin + scopeError.pathname).toBe(redirect);
+      expect(scopeError.searchParams.get("error")).toBe("invalid_scope");
+      expect(scopeError.searchParams.has("code")).toBe(false);
+      const first = await prompt(client.state.publicId, user);
+      const second = await prompt(other.state.publicId, user);
+      for (const [page, application] of [
+        [first, client],
+        [second, other],
+      ] as const) {
+        const response = await user.request(page);
+        expect(response.status).toBe(200);
+        const payload = await response.json();
+        expect(payload).toMatchObject({
+          applicationName: "Synthetic client",
+          applicationId: application.state.publicId,
+          required: [{ code: "read", description: "Read" }],
+          optional: [{ code: "write", description: "Write" }],
+        });
+        expect(JSON.stringify(payload)).not.toContain(application.state.id);
+      }
+      const refused = await user.request(
+        await continuation(await user.request(second, { selected: ["write"] })),
+      );
+      expect(new URL(location(refused)).searchParams.get("error")).toBe(
+        "access_denied",
+      );
+      expect(
+        await store.read((reader) => reader.currentGrants(accountId)),
+      ).toEqual([]);
+      const renamed = ClientApplication.rehydrate({
+        ...client.state,
+        displayName: "Renamed synthetic client",
+        revision: client.state.revision + 1,
+      });
+      await store.write(null, (writer) =>
+        writer.saveClient(renamed, accountId),
+      );
+      expect((await user.request(first)).status).toBe(403);
+      const fresh = await user.request(
+        await prompt(client.state.publicId, user),
+      );
+      expect(await fresh.json()).toMatchObject({
+        applicationName: "Renamed synthetic client",
+        applicationId: client.state.publicId,
+      });
+    });
+
+    it("blocks new consent and existing credentials for disabled clients until fresh authorization", async () => {
+      const { accountId, sid, client } = await fixture();
+      const user = browser(sid.value);
+      const publicId = client.state.publicId;
+      const code = await approve(user, await prompt(publicId, user), ["read"]);
+      const original = await tokens(await exchange(publicId, code));
+      const change = (enabled: boolean, revision: number) =>
+        store.write(null, (writer) =>
+          writer.saveClient(
+            ClientApplication.rehydrate({ ...client.state, enabled, revision }),
+            accountId,
+          ),
+        );
+      await change(false, 2);
+      expect((await user.request(authorization(publicId))).status).toBe(400);
+      expect(
+        await admit(runtime.oauth, original.access_token, "read"),
+      ).toBeUndefined();
+      const renewal = await token({
+        client_id: publicId,
+        grant_type: "refresh_token",
+        refresh_token: original.refresh_token,
+      });
+      expect(renewal.status).toBe(401);
+      expect(await renewal.json()).toEqual({ error: "invalid_client" });
+      await change(true, 3);
+      expect(
+        await admit(runtime.oauth, original.access_token, "read"),
+      ).toBeUndefined();
+      const fresh = await tokens(
+        await exchange(
+          publicId,
+          await approve(user, await prompt(publicId, user), ["read"]),
+        ),
+      );
+      expect(
+        await admit(runtime.oauth, fresh.access_token, "read"),
+      ).toBeDefined();
+      expect(
+        await admit(runtime.oauth, original.access_token, "read"),
+      ).toBeUndefined();
+    });
+
+    it("fails closed when PostgreSQL authorization is unavailable, without recording a business denial", async () => {
+      const { sid, client } = await fixture();
+      const user = browser(sid.value);
+      const code = await approve(
+        user,
+        await prompt(client.state.publicId, user),
+        ["read"],
+      );
+      const issued = await tokens(await exchange(client.state.publicId, code));
+      const pendingCode = await approve(
+        user,
+        await prompt(client.state.publicId, user),
+        ["read"],
+      );
+      const held = Promise.withResolvers<undefined>();
+      const release = Promise.withResolvers<undefined>();
+      const blocker = db.transaction().execute(async (trx) => {
+        await sql`select pg_advisory_xact_lock(728194002)`.execute(trx);
+        held.resolve(undefined);
+        await release.promise;
+      });
+      record.mockClear();
+      try {
+        await Promise.race([held.promise, blocker]);
+        await expect(
+          admit(runtime.oauth, issued.access_token, "read"),
+        ).rejects.toMatchObject({ code: "55P03" });
+        const response = await exchange(client.state.publicId, pendingCode);
+        expect(response.status).toBe(503);
+        expect(await response.json()).toEqual({ error: "server_error" });
+        expect(record).not.toHaveBeenCalled();
+      } finally {
+        release.resolve(undefined);
+        await blocker;
+      }
+      expect(
+        await admit(runtime.oauth, issued.access_token, "read"),
+      ).toBeDefined();
+      await tokens(await exchange(client.state.publicId, pendingCode));
+    });
+
     it("suppresses commit-failed consent and token responses and supports retry of rolled back consumption", async () => {
       const { sid, client } = await fixture();
       const user = browser(sid.value);
@@ -611,7 +757,11 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       const code = await approve(user, await prompt(publicId, user));
       const initial = await tokens(await exchange(publicId, code));
       const grantId = await store.write(accountId, async (writer) => {
-        const grant = (await writer.grants(accountId))[0];
+        const grant = await writer.activeGrant({
+          accountId,
+          clientId: client.state.id,
+          resourceId: resource.id,
+        });
         if (!grant) {
           throw new Error("Expected a test grant");
         }
