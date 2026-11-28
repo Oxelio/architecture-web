@@ -81,7 +81,8 @@ if (Boolean(databaseUrl) !== Boolean(redisUrl)) {
 describe.skipIf(!databaseUrl || !redisUrl)(
   "IAM event PostgreSQL boundaries",
   () => {
-    const schema = `iam_event_${randomUUID().replaceAll("-", "")}`;
+    const fixtureId = randomUUID().replaceAll("-", "");
+    const databaseName = `iam_refactor_test_event_${fixtureId}`;
     let db: Kysely<AppDatabase>, admin: Pool;
     let outbox: KyselyOutboxRepositoryAdapter,
       writer: KyselyOutboxWriterAdapter;
@@ -95,18 +96,17 @@ describe.skipIf(!databaseUrl || !redisUrl)(
         throw new Error("A dedicated IAM test database is required");
       }
       admin = new Pool({ connectionString: databaseUrl });
-      await admin.query(`create schema "${schema}"`);
+      // Advisory locks are database-wide, including the IAM fence exercised by the HTTP contention tests.
+      await admin.query(`create database "${databaseName}"`);
+      const isolated = new URL(databaseUrl);
+      isolated.pathname = `/${databaseName}`;
       db = new Kysely<AppDatabase>({
         dialect: new PostgresDialect({
-          pool: new Pool({
-            connectionString: databaseUrl,
-            options: `-c search_path=${schema}`,
-          }),
+          pool: new Pool({ connectionString: isolated.href }),
         }),
       });
       const result = await new Migrator({
         db,
-        migrationTableSchema: schema,
         provider: { getMigrations: async () => getAllMigrations() },
       }).migrateToLatest();
       if (result.error) {
@@ -116,7 +116,7 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       writer = new KyselyOutboxWriterAdapter(db as never);
       notifications = new KyselyNotificationRepositoryAdapter(db as never);
       // Real deployments initialize a published security policy at composition.
-      // This isolated integration schema needs the same prerequisite before
+      // This isolated integration database needs the same prerequisite before
       // exercising account deletion through its persistence boundary.
       await new KyselySecurityConfigurationAdapter(
         db as never,
@@ -128,7 +128,7 @@ describe.skipIf(!databaseUrl || !redisUrl)(
         await db.destroy();
       }
       if (admin) {
-        await admin.query(`drop schema if exists "${schema}" cascade`);
+        await admin.query(`drop database if exists "${databaseName}"`);
         await admin.end();
       }
     });
@@ -797,7 +797,7 @@ describe.skipIf(!databaseUrl || !redisUrl)(
         { channel: "email", destination: "old@example.test" },
       ]);
       await notifications.createForEvent(fact.eventId, [original]);
-      // Simulate inconsistent imported data in this disposable schema, not a supported upgrade path.
+      // Simulate inconsistent imported data in the disposable event database.
       await db
         .deleteFrom("notification_consumptions")
         .where("source_event_id", "=", fact.eventId)
@@ -1807,7 +1807,7 @@ describe.skipIf(!databaseUrl || !redisUrl)(
     );
 
     it("preserves legacy attempt counts and leaves historical terminal rows alone during upgrade", async () => {
-      const legacySchema = `${schema}_legacy`;
+      const legacySchema = `iam_event_${fixtureId}_legacy`;
       await admin.query(`create schema "${legacySchema}"`);
       const legacyDb = new Kysely<AppDatabase>({
         dialect: new PostgresDialect({

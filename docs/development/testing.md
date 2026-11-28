@@ -251,7 +251,8 @@ test role can create this database.
 
 The IAM correction extends the isolated suite with stale credential saves (including MFA), identity-bound recovery issuance in both orderings, stale MFA generations, unsafe publication/restoration, mixed administrator mutations, a real pre-refactor database upgrade, and publication inside actual registration/sign-in workflows. Fixtures use only their generated schemas and owned Redis keys. These scenarios must execute with both integration URLs; ordinary skipped runs provide no database evidence.
 
-The event suite uses a separate generated PostgreSQL schema to exercise real
+The event suite uses a disposable PostgreSQL database so its IAM advisory locks
+are isolated from concurrent suites' contention tests. It exercises real
 `SKIP LOCKED` behavior, distinct concurrent claims, expired/replaced-owner
 finalization in both success/failure orderings, ten abandoned attempts,
 independent notification channel updates, acknowledgement/archive preservation,
