@@ -38,7 +38,7 @@ const importApiPackage = (name: string) =>
 
 function port(name: string) {
   const value = process.env[name];
-  if (!value || !/^[1-9][0-9]{0,4}$/u.test(value) || Number(value) > 65535) {
+  if (!value || !/^[1-9]\d{0,4}$/u.test(value) || Number(value) > 65535) {
     throw new Error("Set the published Compose port in " + name);
   }
   return value;
@@ -52,13 +52,13 @@ function configure(issuer: string) {
     DATABASE_PORT: port("MCP_SPIKE_PG_PORT"),
     DATABASE_NAME: "iam_mcp_spike",
     DATABASE_USER: "mcp_spike",
-    DATABASE_PASSWORD: "mcp_spike",
+    DATABASE_PASSWORD: process.env["MCP_SPIKE_PG_PASSWORD"],
     REDIS_HOST: "127.0.0.1",
     REDIS_PORT: port("MCP_SPIKE_REDIS_PORT"),
     SMTP_HOST: "127.0.0.1",
     SMTP_PORT: "9",
     SMTP_USERNAME: "mcp_spike",
-    SMTP_PASSWORD: "mcp_spike",
+    SMTP_PASSWORD: key(),
     SMTP_FROM_ADDRESS: "spike@example.test",
     SMTP_VERIFY_URL: issuer + "/verify",
     SMTP_RECOVERY_URL: issuer + "/recovery",
@@ -88,37 +88,48 @@ function configure(issuer: string) {
   delete process.env["NOTIFICATIONS_SMS_WEBHOOK_URL"];
 }
 
-export type CloseHook = (callback: () => unknown | Promise<unknown>) => void;
+export type CloseHook = (callback: () => unknown) => void;
 
-export async function startFixture(after: CloseHook) {
+interface PilotFixture {
+  issuer: string;
+  listenPort: number;
+  keyFile: string;
+  certFile: string;
+  clients: { publicId: string; callback: string }[];
+}
+
+export async function startFixture(after: CloseHook, pilot?: PilotFixture) {
   const temporary = await mkdtemp(join(tmpdir(), "mcp-feasibility-"));
   after(() => rm(temporary, { recursive: true, force: true }));
-  const certFile = join(temporary, "cert.pem");
-  const keyFile = join(temporary, "key.pem");
-  await promisify(execFile)(process.env["MCP_SPIKE_OPENSSL"] ?? "openssl", [
-    "req",
-    "-x509",
-    "-newkey",
-    "rsa:2048",
-    "-nodes",
-    "-days",
-    "1",
-    "-subj",
-    "/CN=127.0.0.1",
-    "-addext",
-    "subjectAltName=IP:127.0.0.1",
-    "-keyout",
-    keyFile,
-    "-out",
-    certFile,
-  ]);
+  const certFile = pilot?.certFile ?? join(temporary, "cert.pem");
+  const keyFile = pilot?.keyFile ?? join(temporary, "key.pem");
+  if (!pilot)
+    await promisify(execFile)(process.env["MCP_SPIKE_OPENSSL"] ?? "openssl", [
+      "req",
+      "-x509",
+      "-newkey",
+      "rsa:2048",
+      "-nodes",
+      "-days",
+      "1",
+      "-subj",
+      "/CN=127.0.0.1",
+      "-addext",
+      "subjectAltName=IP:127.0.0.1",
+      "-keyout",
+      keyFile,
+      "-out",
+      certFile,
+    ]);
   const [key, cert] = await Promise.all([
     readFile(keyFile),
     readFile(certFile),
   ]);
   const knownRoots = getCACertificates("default");
-  setDefaultCACertificates([...knownRoots, cert.toString("utf8")]);
-  after(() => setDefaultCACertificates(knownRoots));
+  if (!pilot) {
+    setDefaultCACertificates([...knownRoots, cert.toString("utf8")]);
+    after(() => setDefaultCACertificates(knownRoots));
+  }
   const spki = new X509Certificate(cert).publicKey.export({
     type: "spki",
     format: "der",
@@ -131,12 +142,12 @@ export async function startFixture(after: CloseHook) {
   });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolve);
+    server.listen(pilot?.listenPort ?? 0, "127.0.0.1", resolve);
   });
   const address = server.address();
   if (!address || typeof address === "string")
     throw new Error("Expected a loopback listener");
-  const issuer = "https://127.0.0.1:" + String(address.port);
+  const issuer = pilot?.issuer ?? "https://127.0.0.1:" + String(address.port);
   configure(issuer);
   await import("../../../apps/api/src/scripts/migrate-up.js");
   const config = loadConfig();
@@ -164,40 +175,45 @@ export async function startFixture(after: CloseHook) {
 
   await db
     .insertInto("iam_delegated_clients")
-    .values({
-      id: randomUUID(),
-      public_id: clientId,
-      display_name: "MCP feasibility client",
-      redirect_uris: [redirectUri],
-      enabled: true,
-      revision: 1,
-      policies: JSON.stringify(
-        [resource, other].map(({ id }) => ({
-          resourceId: id,
-          required: [permissions.read],
-          optional: [permissions.account, permissions.write],
-        })),
+    .values(
+      (pilot?.clients ?? [{ publicId: clientId, callback: redirectUri }]).map(
+        (client) => ({
+          id: randomUUID(),
+          public_id: client.publicId,
+          display_name: "MCP feasibility client",
+          redirect_uris: [client.callback],
+          enabled: true,
+          revision: 1,
+          policies: JSON.stringify(
+            [resource, other].map(({ id }) => ({
+              resourceId: id,
+              required: [permissions.read],
+              optional: [permissions.account, permissions.write],
+            })),
+          ),
+        }),
       ),
-    })
+    )
     .execute();
-  await db
-    .insertInto("iam_delegated_clients")
-    .values({
-      id: randomUUID(),
-      public_id: writeOnlyClientId,
-      display_name: "Independent write probe",
-      redirect_uris: [redirectUri],
-      enabled: true,
-      revision: 1,
-      policies: JSON.stringify([
-        {
-          resourceId: resource.id,
-          required: [permissions.write],
-          optional: [],
-        },
-      ]),
-    })
-    .execute();
+  if (!pilot)
+    await db
+      .insertInto("iam_delegated_clients")
+      .values({
+        id: randomUUID(),
+        public_id: writeOnlyClientId,
+        display_name: "Independent write probe",
+        redirect_uris: [redirectUri],
+        enabled: true,
+        revision: 1,
+        policies: JSON.stringify([
+          {
+            resourceId: resource.id,
+            required: [permissions.write],
+            optional: [],
+          },
+        ]),
+      })
+      .execute();
   const { sql } = await importApiPackage("kysely");
   const withFence = (run: () => Promise<void>) =>
     db.transaction().execute(async (trx) => {
@@ -277,6 +293,7 @@ export async function startFixture(after: CloseHook) {
     db,
     module: { ...module, oauth: module.oauth },
     server,
+    temporary,
     resource,
     other,
     issuer,

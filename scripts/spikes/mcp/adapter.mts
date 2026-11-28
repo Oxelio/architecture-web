@@ -14,7 +14,10 @@ import { permissions, type startFixture } from "./fixture.mjs";
 type Fixture = Awaited<ReturnType<typeof startFixture>>;
 type Permission = (typeof permissions)[keyof typeof permissions];
 type Denial =
-  "invalid_token" | "insufficient_scope" | "temporarily_unavailable";
+  | "invalid_token"
+  | "insufficient_scope"
+  | "permission_unavailable"
+  | "temporarily_unavailable";
 type Admission = { accountId: string } | Denial;
 
 export const toolPermissions = new Map<string, Permission>([
@@ -68,21 +71,20 @@ async function classify(
         subjectId = family.account_id;
         const scope =
           typeof token.scope === "string" ? token.scope.split(/\s+/u) : [];
-        const decision = await oauth.authority.admit(tx.reader, {
-          credential: family.authority,
-          intendedResourceId: resource.id,
-          permission,
-          scope,
-        });
-        if (decision.success) return decision.value;
-        // A currently usable entitlement on this same token distinguishes missing scope from an unusable grant.
+        // The IAM authority evaluates current generations once under its shared fence.
         const current = await oauth.authority.currentEntitlements(
           tx.reader,
           family.authority,
         );
-        return current.some(({ code }) => scope.includes(code))
+        const effective = current.filter(({ code }) => scope.includes(code));
+        if (effective.length === 0) return "invalid_token";
+        if (effective.some(({ code }) => code === permission)) {
+          return { accountId: family.authority.accountId };
+        }
+        const client = await tx.reader.client(family.authority.clientId);
+        return client?.policyFor(resource)?.optional.includes(permission)
           ? "insufficient_scope"
-          : "invalid_token";
+          : "permission_unavailable";
       },
     );
     if (audit && typeof outcome === "string") {
@@ -105,16 +107,21 @@ async function classify(
 const descriptions = {
   invalid_token: "Connect an authorized account to continue.",
   insufficient_scope: "The connection does not have the requested permission.",
+  permission_unavailable:
+    "The connection does not have the requested permission.",
   temporarily_unavailable: "The account service is temporarily unavailable.",
 } as const;
 
-function challenge(metadata: string, permission: Permission, reason: Denial) {
-  const scope = [...new Set([permissions.read, permission])].join(" ");
+function challenge(
+  metadata: string,
+  permission: Permission,
+  reason: "invalid_token" | "insufficient_scope",
+) {
   return (
     'Bearer resource_metadata="' +
     metadata +
     '", scope="' +
-    scope +
+    permission +
     '", error="' +
     reason +
     '", error_description="' +
@@ -127,7 +134,7 @@ function denied(metadata: string, permission: Permission, reason: Denial) {
   return {
     isError: true,
     content: [{ type: "text" as const, text: descriptions[reason] }],
-    ...(reason !== "temporarily_unavailable" && {
+    ...((reason === "invalid_token" || reason === "insufficient_scope") && {
       _meta: {
         "mcp/www_authenticate": [challenge(metadata, permission, reason)],
       },
@@ -154,9 +161,7 @@ function buildMcpServer(
     version: "0.0.0",
   });
   function declaredScope(permission: Permission) {
-    return [
-      { type: "oauth2", scopes: [...new Set([permissions.read, permission])] },
-    ] as const;
+    return [{ type: "oauth2", scopes: [permission] }] as const;
   }
   function guarded<Input>(
     permission: Permission,
@@ -184,7 +189,7 @@ function buildMcpServer(
       mimeType: RESOURCE_MIME_TYPE,
       _meta: { ui: { csp: { connectDomains: [], resourceDomains: [] } } },
     },
-    async () => ({
+    () => ({
       contents: [{ uri: viewUri, mimeType: RESOURCE_MIME_TYPE, text: html }],
     }),
   );
@@ -281,16 +286,21 @@ const namedCall = z.object({
 const httpStatus = {
   invalid_token: 401,
   insufficient_scope: 403,
+  permission_unavailable: 403,
   temporarily_unavailable: 503,
 };
 
-export async function mountProbe(fixture: Fixture, html: string) {
+export async function mountProbe(
+  fixture: Fixture,
+  html: string,
+  { httpDiagnostic = false }: { httpDiagnostic?: boolean } = {},
+) {
   const { api, issuer, resource, module } = fixture;
   const host = new URL(issuer).host;
   const metadataPath = "/.well-known/oauth-protected-resource/mcp";
   const metadata = issuer + metadataPath;
   await api.register(async (app) => {
-    app.addHook("onRequest", async (request, reply) => {
+    app.addHook("onRequest", (request, reply, done) => {
       reply.header("Cache-Control", "no-store");
       if (
         request.headers.host !== host ||
@@ -298,8 +308,10 @@ export async function mountProbe(fixture: Fixture, html: string) {
         (request.headers.origin !== undefined &&
           request.headers.origin !== issuer)
       ) {
-        return reply.code(403).send({ error: "invalid_origin" });
+        reply.code(403).send({ error: "invalid_origin" });
+        return;
       }
+      done();
     });
     app.get(metadataPath, { config: { cors: false } }, () => ({
       resource: resource.uri,
@@ -314,55 +326,66 @@ export async function mountProbe(fixture: Fixture, html: string) {
       handler: (_request, reply) =>
         reply.header("Allow", "POST").code(405).send(),
     });
-    app.post(
-      "/mcp",
-      { bodyLimit: 8192, config: { cors: false } },
-      async (request, reply) => {
-        const bearer = /^Bearer ([A-Za-z0-9._~-]{1,2048})$/iu.exec(
-          request.headers.authorization ?? "",
-        )?.[1];
-        const call = namedCall.safeParse(request.body);
-        const requested = call.success
-          ? toolPermissions.get(call.data.params.name)
-          : undefined;
-        // On this loopback spike only, exercise the RFC HTTP response as well as the host tool-result response.
-        if (requested && request.headers["x-spike-auth-mode"] === "http") {
-          const result = await classify(fixture, bearer, requested);
-          if (typeof result === "string") {
-            if (result !== "temporarily_unavailable")
-              reply.header(
-                "WWW-Authenticate",
-                challenge(metadata, requested, result),
-              );
-            return reply.code(httpStatus[result]).send({ error: result });
+    function registerEndpoint(path: string, httpErrors: boolean) {
+      app.post(
+        path,
+        { bodyLimit: 8192, config: { cors: false } },
+        async (request, reply) => {
+          const bearer =
+            /^[Bb][Ee][Aa][Rr][Ee][Rr] ([A-Za-z\d._~-]{1,2048})$/u.exec(
+              request.headers.authorization ?? "",
+            )?.[1];
+          const call = namedCall.safeParse(request.body);
+          const requested = call.success
+            ? toolPermissions.get(call.data.params.name)
+            : undefined;
+          const admission =
+            httpErrors && requested
+              ? await classify(fixture, bearer, requested)
+              : undefined;
+          if (httpErrors && requested && admission !== undefined) {
+            const result = admission;
+            if (typeof result === "string") {
+              if (result === "invalid_token" || result === "insufficient_scope")
+                reply.header(
+                  "WWW-Authenticate",
+                  challenge(metadata, requested, result),
+                );
+              return reply.code(httpStatus[result]).send({ error: result });
+            }
           }
-        }
-        // Final admission always executes in the tool handler. A preliminary HTTP classification grants nothing.
-        const mcp = buildMcpServer(
-          module,
-          metadata,
-          html,
-          (permission) => classify(fixture, bearer, permission),
-          async () =>
-            typeof (await classify(
-              fixture,
-              bearer,
-              permissions.write,
-              false,
-            )) !== "string",
-        );
-        const transport = new NodeStreamableHTTPServerTransport({
-          sessionIdGenerator: undefined,
-          enableJsonResponse: true,
-        });
-        reply.hijack();
-        reply.raw.setHeader("Cache-Control", "no-store");
-        reply.raw.once("close", () => {
-          void mcp.close().catch(() => undefined);
-        });
-        await mcp.connect(transport);
-        await transport.handleRequest(request.raw, reply.raw, request.body);
-      },
-    );
+          const mcp = buildMcpServer(
+            module,
+            metadata,
+            html,
+            (permission) =>
+              requested === permission && admission !== undefined
+                ? Promise.resolve(admission)
+                : classify(fixture, bearer, permission),
+            async () =>
+              typeof (await classify(
+                fixture,
+                bearer,
+                permissions.write,
+                false,
+              )) !== "string",
+          );
+          const transport = new NodeStreamableHTTPServerTransport({
+            sessionIdGenerator: undefined,
+            enableJsonResponse: true,
+          });
+          reply.hijack();
+          reply.raw.setHeader("Cache-Control", "no-store");
+          reply.raw.once("close", () => {
+            void mcp.close().catch(() => undefined);
+          });
+          await mcp.connect(transport);
+          await transport.handleRequest(request.raw, reply.raw, request.body);
+        },
+      );
+    }
+    registerEndpoint("/mcp", false);
+    // The local test exercises the HTTP envelope on a fixed diagnostic route.
+    if (httpDiagnostic) registerEndpoint("/spike-http", true);
   });
 }

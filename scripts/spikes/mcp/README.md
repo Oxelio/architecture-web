@@ -17,7 +17,11 @@ pnpm install --frozen-lockfile
 pnpm --filter api... build
 npm --prefix scripts/spikes/mcp ci --ignore-scripts
 npm --prefix scripts/spikes/mcp run typecheck
+$env:VITE_API_BASE_URL = '/v1'
+pnpm --filter web exec vite build --outDir ../../.env.mcp-pilot/web --emptyOutDir
+Remove-Item Env:VITE_API_BASE_URL
 
+$env:MCP_SPIKE_PG_PASSWORD = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
 docker compose -f scripts/spikes/mcp/compose.yml up -d --wait
 $env:MCP_SPIKE_PG_PORT = ((docker compose -f scripts/spikes/mcp/compose.yml port postgres 5432) -split ':')[-1]
 $env:MCP_SPIKE_REDIS_PORT = ((docker compose -f scripts/spikes/mcp/compose.yml port redis 6379) -split ':')[-1]
@@ -28,16 +32,20 @@ try {
   npm --prefix scripts/spikes/mcp test
 } finally {
   docker compose -f scripts/spikes/mcp/compose.yml down --volumes
-  Remove-Item Env:MCP_SPIKE_PG_PORT, Env:MCP_SPIKE_REDIS_PORT, Env:MCP_SPIKE_OPENSSL, Env:MCP_SPIKE_BROWSER
+  Remove-Item Env:MCP_SPIKE_PG_PASSWORD, Env:MCP_SPIKE_PG_PORT, Env:MCP_SPIKE_REDIS_PORT, Env:MCP_SPIKE_OPENSSL, Env:MCP_SPIKE_BROWSER
 }
 ```
 
 If OpenSSL is available on `PATH`, omit `MCP_SPIKE_OPENSSL`. If
 `MCP_SPIKE_BROWSER` is unset, Node runs the server and Inspector checks without
-the optional Chromium subtest. Containers are scoped to this Compose project and
+the Chromium subtests. Containers are scoped to this Compose project and
 bind dynamic ports on loopback. PostgreSQL and Redis use disposable storage.
 The probe starts a transient loopback HTTPS endpoint. It uses process-local
 certificate trust and cleans up the certificate and Inspector session files.
+The [repository validation workflow](../../../.github/workflows/repository-validation.yml)
+records native Node and source-mapped Chromium LCOV for SonarCloud. The
+spike source remains in analysis and the `.test.mts` files are classified as
+tests.
 
 ## Evidence boundaries
 
@@ -46,17 +54,21 @@ certificate trust and cleans up the certificate and Inspector session files.
 | [Real runtime journey](feasibility.test.mts)  | Stateless JSON Streamable HTTP, exact protected-resource discovery, public S256 clients, success and denial callback issuer binding, partial consent, later extension, refresh rotation, final per-tool resource and grant checks, independent scopes, synchronous revocation, user isolation and dependency timeout. |
 | [Inspector CLI subtest](feasibility.test.mts) | A pinned independent text client negotiates, lists and calls a protected tool using an already-authorized synthetic credential.                                                                                                                                                                                       |
 | [Chromium subtest](feasibility.test.mts)      | The SDK host message bridge loads the React Apps resource in a sandboxed iframe. A partial grant yields read-only preferences. A click executes one explicit desired-state change and a text call reads the confirmed state.                                                                                          |
+| [Pilot Web subtest](feasibility.test.mts)     | Chromium completes the real first-party sign-in and partial-consent screens. A controlled SDK callback exchanges the code and reads preferences. Public signup is unavailable through the pilot listener.                                                                                                             |
 
-The 2026-11-28 clean-fixture run applied the repository migrations and passed all
-three Node test results, including the Brave and Inspector subtests. The SDK
-performed protected-resource and issuer discovery, the S256 flow, code exchange
-and refresh. The API build, standalone typecheck and repository script typecheck
-passed. An npm audit of the standalone lockfile reported zero advisories after
-pinning Zod 4.6.6. The inherited dependency review remains part of the activation
-obligations.
+The revised clean-fixture run on 2026-11-29 applied the repository migrations
+and passed all four Node test results, including Inspector, Brave Apps, and the
+first-party Web sign-in and consent smoke test. The SDK performed discovery,
+S256, code exchange and refresh. The write-only client started from a challenge
+that requested write alone. After optional withdrawal, the old token could
+still read and was denied write with the operation-specific upgrade hint.
+Both LCOV reports passed normalization and source checks. The inherited
+dependency review remains part of the activation obligations.
 
-The probe checks local compatibility only. A hosted private ChatGPT run needs a
-reachable, authorized HTTPS test instance and a configured predefined client.
+The [pilot guide](pilot.md) provides the isolated HTTPS launcher and manual
+scenario matrix. A hosted private ChatGPT run needs authorized reachability
+and a configured predefined client. The local probe is independent of the
+hosted walkthrough.
 The [Technical Design](../../../docs/technical-designs/TD-MCP-001.md#required-human-validation)
 records those scenarios and the deferred activation obligations. The spike
 admission helper exercises the design seam with IAM's existing authority. It is

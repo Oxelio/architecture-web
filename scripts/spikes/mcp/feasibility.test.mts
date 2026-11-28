@@ -10,36 +10,36 @@ import { promisify } from "node:util";
 import {
   Client,
   discoverOAuthServerInfo,
+  exchangeAuthorization,
   extractResourceMetadataUrl,
+  startAuthorization,
   StreamableHTTPClientTransport,
 } from "@modelcontextprotocol/client";
 import { createMcpFastifyApp } from "@modelcontextprotocol/fastify";
 import { build } from "esbuild";
 import { chromium } from "playwright-core";
+import { z } from "zod";
 
 import { mountProbe, viewUri } from "./adapter.mjs";
-import { permissions, startFixture, writeOnlyClientId } from "./fixture.mjs";
+import {
+  browserCoveragePath,
+  browserInstrumentation,
+  readBrowserCoverage,
+  writeBrowserCoverage,
+} from "./browser-coverage.test.mjs";
+import {
+  clientId,
+  permissions,
+  redirectUri,
+  startFixture,
+  writeOnlyClientId,
+} from "./fixture.mjs";
 import { authorize, refresh, tokenRequest } from "./oauth.mjs";
+import { buildView, pilotConfig, servePilotWeb } from "./pilot.mjs";
 
 const source = (file: string) => fileURLToPath(new URL(file, import.meta.url));
 const browserPath = process.env["MCP_SPIKE_BROWSER"];
-const view = async () => {
-  const buildResult = await build({
-    entryPoints: [source("./view.tsx")],
-    write: false,
-    bundle: true,
-    format: "iife",
-    jsx: "automatic",
-    define: { "process.env.NODE_ENV": '"production"' },
-  });
-  const script = buildResult.outputFiles[0]?.text;
-  assert(script, "The React view bundle was built");
-  return (
-    '<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'"><div id="root"></div><script>' +
-    script.replace(/<\/script/giu, "<\\/script") +
-    "</script>"
-  );
-};
+const browserPlugins = browserCoveragePath ? [browserInstrumentation] : [];
 
 function safeResult(result: {
   structuredContent?: unknown;
@@ -52,14 +52,14 @@ function safeResult(result: {
   return result.structuredContent as Record<string, unknown>;
 }
 
-test(
+await test(
   "existing Fastify, OAuth, PostgreSQL and Redis support the synthetic MCP journey",
-  { timeout: 90_000 },
+  { timeout: 120_000 },
   async (t) => {
     const fixture = await startFixture((close) => t.after(close));
     const { api, server, issuer, resource, other, module, db } = fixture;
-    const html = await view();
-    await mountProbe(fixture, html);
+    const html = await buildView(browserPlugins);
+    await mountProbe(fixture, html, { httpDiagnostic: true });
     await api.ready();
     server.on("request", api.routing);
     const direct = createMcpFastifyApp();
@@ -99,12 +99,11 @@ test(
     ]);
 
     async function raw(name: string, token?: string, origin?: string) {
-      return fetch(resource.uri, {
+      return fetch(issuer + "/spike-http", {
         method: "POST",
         headers: {
           "content-type": "application/json",
           accept: "application/json, text/event-stream",
-          "x-spike-auth-mode": "http",
           ...(token && { authorization: "Bearer " + token }),
           ...(origin && { origin }),
         },
@@ -171,15 +170,26 @@ test(
 
     const anonymous = await connection();
     const descriptors = await anonymous.listTools();
-    assert.deepEqual(descriptors.tools.map(({ name }) => name).sort(), [
-      "get_my_account",
-      "get_notification_preferences",
-      "set_notification_preference",
-    ]);
+    assert.deepEqual(
+      descriptors.tools
+        .map(({ name }) => name)
+        .sort((a, b) => a.localeCompare(b)),
+      [
+        "get_my_account",
+        "get_notification_preferences",
+        "set_notification_preference",
+      ],
+    );
     assert(
       descriptors.tools.every(({ _meta }) =>
         Array.isArray(_meta?.["securitySchemes"]),
       ),
+    );
+    assert.deepEqual(
+      descriptors.tools.find(
+        ({ name }) => name === "set_notification_preference",
+      )?._meta?.["securitySchemes"],
+      [{ type: "oauth2", scopes: [permissions.write] }],
     );
     assert(
       (await anonymous.callTool({ name: "get_my_account", arguments: {} }))
@@ -227,13 +237,31 @@ test(
       JSON.stringify(limited._meta),
       /mcp\/www_authenticate.*insufficient_scope/u,
     );
-    assert(
-      (
-        await partial.callTool({
-          name: "set_notification_preference",
-          arguments: { channel: "email", enabled: false },
-        })
-      ).isError,
+    const upgrade = await partial.callTool({
+      name: "set_notification_preference",
+      arguments: { channel: "email", enabled: false },
+    });
+    assert(upgrade.isError);
+    const upgradeHint = z
+      .string()
+      .array()
+      .parse(upgrade._meta?.["mcp/www_authenticate"])[0];
+    const operationScope = upgradeHint?.match(/scope="([^"]+)"/u)?.[1];
+    assert.equal(operationScope, permissions.write);
+    const requestedUpgrade = [permissions.read, operationScope];
+    const upgradedGrant = await authorize({
+      ...request,
+      requested: requestedUpgrade,
+      selected: requestedUpgrade,
+    });
+    assert(upgradedGrant);
+    assert.deepEqual(
+      new Set(upgradedGrant.scope.split(" ")),
+      new Set(requestedUpgrade),
+    );
+    assert.equal(
+      (await raw("get_my_account", upgradedGrant.access_token)).status,
+      403,
     );
     assert.equal(
       await authorize({ ...request, requested: all, selected: null }),
@@ -280,13 +308,14 @@ test(
       name: "set_notification_preference",
       arguments: { channel: "email", enabled: false },
     };
-    for (const iteration of [1, 2]) {
-      assert.deepEqual(
-        safeResult(await allowed.callTool(mutation)),
-        { channel: "email", enabled: false },
-        "Explicit desired state " + iteration,
-      );
-    }
+    assert.deepEqual(
+      safeResult(await allowed.callTool(mutation)),
+      mutation.arguments,
+    );
+    assert.deepEqual(
+      safeResult(await allowed.callTool(mutation)),
+      mutation.arguments,
+    );
 
     const rotated = await refresh(issuer, resource.uri, extended.refresh_token);
     assert(
@@ -341,23 +370,33 @@ test(
       ).preferences,
       preferences.preferences,
     );
+    const writeChallenge = await raw("set_notification_preference");
+    const writeScope = writeChallenge.headers
+      .get("www-authenticate")
+      ?.match(/scope="([^"]+)"/u)?.[1];
+    assert.equal(writeChallenge.status, 401);
+    assert.equal(writeScope, permissions.write);
     const writeOnly = await authorize({
       ...request,
       sid: bob.sid,
       publicId: writeOnlyClientId,
-      requested: [permissions.write],
+      requested: [writeScope],
       selected: [permissions.write],
     });
     assert(writeOnly);
     const writeOnlyConnection = await connection(writeOnly.access_token);
-    assert(
-      (
-        await writeOnlyConnection.callTool({
-          name: "get_notification_preferences",
-          arguments: {},
-        })
-      ).isError,
+    const unsupported = await writeOnlyConnection.callTool({
+      name: "get_notification_preferences",
+      arguments: {},
+    });
+    assert(unsupported.isError);
+    assert.equal(unsupported._meta?.["mcp/www_authenticate"], undefined);
+    const unsupportedHttp = await raw(
+      "get_notification_preferences",
+      writeOnly.access_token,
     );
+    assert.equal(unsupportedHttp.status, 403);
+    assert.equal(unsupportedHttp.headers.get("www-authenticate"), null);
     assert.deepEqual(safeResult(await writeOnlyConnection.callTool(mutation)), {
       channel: "email",
       enabled: false,
@@ -462,6 +501,7 @@ test(
             write: false,
             bundle: true,
             format: "iife",
+            plugins: browserPlugins,
           });
           const hostCode = host.outputFiles[0]?.text;
           assert(hostCode);
@@ -508,6 +548,12 @@ test(
             0,
           );
           assert.equal(readOnly.changes(), 0);
+          const reports = browserCoveragePath
+            ? await readBrowserCoverage(
+                readOnly.page.locator("html"),
+                readOnly.frame.locator("html"),
+              )
+            : [];
           await readOnly.page.close();
           const writable = await openView(rotatedClient);
           assert.equal(writable.changes(), 0);
@@ -534,11 +580,51 @@ test(
           await writable.frame
             .getByText("fixture-alice-" + suffix, { exact: true })
             .waitFor();
+          if (browserCoveragePath)
+            reports.push(
+              ...(await readBrowserCoverage(
+                writable.page.locator("html"),
+                writable.frame.locator("html"),
+              )),
+            );
           await writable.page.close();
+          await writeBrowserCoverage(reports);
         } finally {
           await browser.close();
         }
       },
+    );
+
+    const grants = await module.iam.delegatedAuthorization.listGrants.execute({
+      accountId: alice.id,
+    });
+    assert(grants.success);
+    const target = grants.value.find(
+      ({ resourceId }) => resourceId === resource.id,
+    );
+    assert(target);
+    const withdrawal =
+      await module.iam.delegatedAuthorization.withdrawPermission.execute({
+        accountId: alice.id,
+        grantId: target.id,
+        permission: permissions.write,
+      });
+    assert(withdrawal.success && withdrawal.value);
+    const withdrawn = await raw(
+      "set_notification_preference",
+      rotated.access_token,
+    );
+    assert.equal(withdrawn.status, 403);
+    assert.match(
+      withdrawn.headers.get("www-authenticate") ?? "",
+      /scope="notifications\.preferences\.write", error="insufficient_scope"/u,
+    );
+    const revokedWrite = await rotatedClient.callTool(mutation);
+    assert(revokedWrite.isError);
+    assert.match(JSON.stringify(revokedWrite._meta), /insufficient_scope/u);
+    assert.equal(
+      (await raw("get_notification_preferences", rotated.access_token)).status,
+      200,
     );
 
     assert(
@@ -578,6 +664,125 @@ test(
       (await raw("get_notification_preferences", foreignAccount.access_token))
         .status,
       401,
+    );
+
+    await t.test(
+      "pilot serves the first-party login and consent pages without exposing account creation",
+      { skip: !browserPath },
+      async () => {
+        const password = randomBytes(32).toString("base64url") + "-Aa8!";
+        const config = pilotConfig.parse({
+          issuer,
+          listenPort: Number(new URL(issuer).port),
+          keyFile: "unused-by-this-smoke-test",
+          certFile: fixture.certFile,
+          clients: [{ publicId: clientId, callback: redirectUri }],
+          accounts: ["mcp-pilot-alice", "mcp-pilot-bob"].map((username) => ({
+            username,
+            password,
+          })),
+        });
+        assert(
+          !pilotConfig.safeParse({ ...config, issuer: "http://example.test" })
+            .success,
+        );
+        server.off("request", api.routing);
+        await servePilotWeb(
+          fixture,
+          new URL("../../../.env.mcp-pilot/web/", import.meta.url),
+          config.accounts,
+        );
+        const blocked = await fetch(issuer + "/v1/iam/signup", {
+          method: "POST",
+        });
+        assert.equal(blocked.status, 404);
+        assert.equal((await fetch(metadataUrl)).status, 200);
+        const metadata = discovery.authorizationServerMetadata;
+        assert(metadata);
+        const state = randomBytes(24).toString("base64url");
+        const clientInformation = {
+          client_id: clientId,
+          token_endpoint_auth_method: "none",
+        };
+        const { authorizationUrl, codeVerifier } = await startAuthorization(
+          issuer,
+          {
+            metadata,
+            clientInformation,
+            redirectUrl: redirectUri,
+            resource: resource.uri,
+            scope: [permissions.read, permissions.write].join(" "),
+            state,
+          },
+        );
+        const browser = await chromium.launch({
+          executablePath: browserPath,
+          args: ["--ignore-certificate-errors-spki-list=" + fixture.pin],
+        });
+        try {
+          const page = await browser.newPage({ locale: "en-US" });
+          await page.route(redirectUri + "?*", (route) =>
+            route.fulfill({ body: "Synthetic callback" }),
+          );
+          await page.goto(authorizationUrl.href);
+          await page.locator('[name="loginValue"]').waitFor();
+          await page
+            .locator('select[name="loginKind"]')
+            .selectOption("username");
+          await page.locator('[name="loginValue"]').fill("mcp-pilot-alice");
+          await page.locator('[name="password"]').fill(password);
+          await page.locator('form button[type="submit"]').click();
+          await page
+            .getByRole("button", {
+              name: /continue to permissions|continuer vers les autorisations/iu,
+            })
+            .click();
+          const allow = page.getByRole("button", {
+            name: /allow access|autoriser l’accès/iu,
+          });
+          await allow.waitFor();
+          assert.equal(
+            await page.getByRole("checkbox").count(),
+            1,
+            "The requested write permission is optional",
+          );
+          await allow.click();
+          await page.getByText("Synthetic callback").waitFor();
+          const callback = new URL(page.url());
+          assert(
+            callback.searchParams.get("state") === state,
+            "Callback state matches",
+          );
+          assert(
+            callback.searchParams.get("iss") === issuer,
+            "Callback issuer matches",
+          );
+          const code = callback.searchParams.get("code");
+          assert(code, "The browser returned an authorization code");
+          const tokens = await exchangeAuthorization(issuer, {
+            metadata,
+            clientInformation,
+            redirectUri,
+            resource: resource.uri,
+            authorizationCode: code,
+            codeVerifier,
+            iss: issuer,
+          });
+          assert.equal(tokens.scope, permissions.read);
+          const client = await connection(tokens.access_token);
+          assert.equal(
+            safeResult(
+              await client.callTool({
+                name: "get_notification_preferences",
+                arguments: {},
+              }),
+            ).canChange,
+            false,
+          );
+        } finally {
+          await browser.close();
+        }
+      },
     );
   },
 );

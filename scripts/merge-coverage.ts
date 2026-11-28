@@ -133,6 +133,21 @@ if (
       DELEGATED_AUTHORIZATION_SOURCES,
     ]);
   }
+  if (process.argv.includes("--with-mcp-spike")) {
+    const spike = "scripts/spikes/mcp/";
+    coverageReports.push(
+      [
+        "coverage/mcp-spike/lcov.info",
+        ["adapter.mts", "fixture.mts", "oauth.mts", "pilot.mts"].map(
+          (file) => spike + file,
+        ),
+      ],
+      [
+        "coverage/mcp-spike-browser/lcov.info",
+        [spike + "view.tsx", spike + "view-host.mts"],
+      ],
+    );
+  }
   for (const [path, expectedSources] of coverageReports) {
     reports.push({
       path,

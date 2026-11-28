@@ -73,15 +73,30 @@ application completes successfully. Both clients and the view use these tools.
 
 ## 5. Ports and external capabilities
 
-Reuse the existing application and storage contracts. Resolve the production
-credential-classification seam within the OAuth boundary. The current
-`OAuthProvider.admit` returns an admitted account or a refusal. It never
-promises which element failed. The probe uses the existing artifact lookup,
-resource binding, shared PostgreSQL transaction and IAM admission methods to
-distinguish an unusable credential from a missing permission on a usable
-credential. Consolidate the classification and final authorization into one
-authoritative evaluation for production. A preliminary check may guide a
-challenge. Each protected invocation still requires final admission.
+Reuse the existing public application operations and the IAM/OAuth boundary.
+The current `OAuthProvider.admit` returns an admitted account or a refusal.
+Propose a resource admission operation owned by that boundary. It takes the
+presented credential, configured resource, operation permission and request
+deadline. It returns one of the following decisions from a single effective
+evaluation per invocation.
+
+- `admitted` returns only the account identity needed by the application.
+- `invalid_token` covers absent or unusable credentials, including expiration,
+  wrong audience, revoked grants and unusable client or account state.
+- `insufficient_scope` covers a usable credential with no effective permission
+  for the operation. A sanitized recovery hint is available only when the
+  authenticated client's current resource policy permits requesting it.
+- Technical failure propagates as a separate outcome. A timeout, unavailable
+  dependency or unexpected error fails closed without authorizing a call or
+  being recorded as a business denial.
+
+Keep credential validity, client policy, grant lifetime and generations in
+IAM. Within the existing transaction and lock order, validate the token's
+resource and family, evaluate live IAM entitlements once and intersect them
+with token scope. Preserve the denial Audit policy and privacy projection with
+established actor attribution. The adapter receives no grant or token
+internals. The spike accesses provider internals to exercise this seam. The
+production boundary and its tests remain design work.
 
 ## 6. Adapters and composition
 
@@ -119,10 +134,18 @@ receives only the tool's approved projection.
 - Keep static negotiation, descriptors and HTML free of account data. A text
   client invokes the same tools without rendering the UI. The host obtains the
   Apps resource using its tool metadata and connects the sandboxed frame.
-- Request the client's required scopes plus the operation-specific scope as
-  necessary. Treat actual admission as authoritative after partial consent.
-  A consent extension can issue fresh credentials. Old credentials remain
-  limited to their own scope and generations.
+- Advertise only the operation's permission in static descriptors and
+  challenges. The pre-registered client combines that permission with the
+  required scopes from its own approved resource policy. The issuer continues
+  enforcing the exact client policy during authorization. Never use the
+  resource's supported scope list as the requested scope list. With a known,
+  usable connection whose client policy excludes the permission, return a
+  denial without prompting for an unavailable extension.
+- The initial pilot clients require the preference read permission and permit
+  account read and preference write independently. A local write-only probe
+  exercises a different registered policy. A consent extension can issue
+  fresh credentials. Old credentials stay limited to their own scope and
+  generations, including after optional withdrawal.
 
 [MCP authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) ·
 [Streamable HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http) ·
@@ -184,19 +207,23 @@ rotation and rollback, logging, retained data, failover and restore.
 
 ## 14. Error and failure handling
 
-| Condition                                           | HTTP experiment                           | Tool-result experiment                             |
-| --------------------------------------------------- | ----------------------------------------- | -------------------------------------------------- |
-| Missing or unusable credential                      | 401 with a resource metadata challenge    | Sanitized error plus host auth challenge           |
-| Usable credential with insufficient effective scope | 403 with required scopes                  | Sanitized error plus incremental consent challenge |
-| Invalid tool input                                  | Bounded parsing or SDK validation refusal | Sanitized input error                              |
-| Unavailable authorization or application dependency | 503 when detected in HTTP admission       | Temporary failure without a reauthorization prompt |
+| Condition                                           | Proposed HTTP profile                                                                                                        | Hosted pilot tool-result profile                                                    |
+| --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Missing or unusable credential                      | 401 with resource metadata and the operation scope                                                                           | Sanitized error plus the equivalent `mcp/www_authenticate` challenge                |
+| Usable credential with insufficient effective scope | 403 with `insufficient_scope` and the operation scope when the client's policy permits it                                    | Sanitized error and the equivalent incremental challenge for an available extension |
+| Permission outside the current client policy        | 403 with no upgrade hint                                                                                                     | Sanitized denial without a reauthorization prompt                                   |
+| Invalid tool input                                  | Bounded parsing or SDK validation refusal                                                                                    | Sanitized input error                                                               |
+| Authorization or application dependency failure     | 503 at the HTTP boundary when the response is uncommitted. If dispatch has begun, return a sanitized temporary tool failure. | Temporary tool failure without a reauthorization prompt                             |
 
-The loopback probe exercised both response surfaces. For production, confirm
-the exact standard challenge shape and how each host handles the HTTP and
-tool-level variants. In particular, the pinned high-level SDK emits the
-`_meta.securitySchemes` variant used in the spike. Verify top-level metadata
-mirroring and expected linking UX with the hosted client before freezing the
-adapter contract.
+Propose HTTP transport challenges as the production default and a fixed
+server-selected tool-result profile for the hosted pilot. Verify whether the
+host needs that profile for linking and scope extension before deciding whether
+to support it in production. The client cannot select or bypass the mapping
+with a request header. Both profiles use the same authoritative admission
+decision. The local suite exposes its HTTP diagnostic on a separate fixed route
+that the hosted pilot does not register. The pinned high-level SDK emits
+`_meta.securitySchemes`. Verify the top-level mirror and host linking behavior
+before freezing the contract.
 [OpenAI authentication guide](https://developers.openai.com/plugins/build/auth)
 
 ## 15. Validation strategy
@@ -228,8 +255,8 @@ and scope-upgrade UX remains to be verified.
 
 ### Required human validation
 
-1. Prepare an explicitly authorized private HTTPS pilot containing synthetic
-   accounts and resources. Confirm ChatGPT can reach it and register the exact
+1. Follow the [isolated pilot guide](../../scripts/spikes/mcp/pilot.md). Require
+   explicit authorization before granting external reachability. Confirm ChatGPT can reach it and register the exact
    callback and compatible predefined public-client configuration. Inspect
    discovery, successful and refused callbacks, and authorization, exchange and
    refresh resource parameters without retaining credentials.
@@ -239,10 +266,12 @@ and scope-upgrade UX remains to be verified.
    that account access and preference changes use the selected synthetic account.
    Inspector's executed text test used an existing credential and does not
    establish its interactive OAuth behavior.
-3. Confirm the hosted Apps iframe renders the permitted view and that an
-   explicit text request or view action is required for a write. Check read-only
-   presentation, mandatory-notification and Audit semantics, safe failures,
-   accessibility and text-only parity. Complete AC-13 through host evidence.
+3. Confirm the hosted Apps iframe renders the permitted view. Test an explicit
+   text request and view action, a read-only conversation, denied and cancelled
+   confirmation, stale or withdrawn permission and a read-only iframe. Check
+   mandatory-notification and Audit semantics, safe failures, accessibility and
+   text-only parity. The controlled browser test does not establish AC-13. Take
+   an unsupported intent or confirmation behavior back to the functional owner.
 4. Verify ingress, provider behavior and the
    [accepted Work #215 activation obligations](https://github.com/Oxelio/architecture-web/issues/215#issuecomment-7243785996)
    before exposure of real accounts. These include representative concurrent
@@ -256,11 +285,11 @@ network hop. A separately deployed MCP adapter can isolate load and failure
 but needs a supported private admission and command boundary with explicit
 consistency guarantees. HTTP mediation adds an authentication and projection
 boundary around existing first-party routes that expect a first-party session.
-Compare these alternatives in the [proposed ADR](../architecture/decisions/0013-mcp-inbound-adapter-and-runtime-composition.md).
+Compare these alternatives in the [accepted ADR](../architecture/decisions/0013-mcp-inbound-adapter-and-runtime-composition.md).
 
 ## 17. ADR candidates and referenced ADRs
 
-Recommend review of
+See accepted
 [ADR-0013](../architecture/decisions/0013-mcp-inbound-adapter-and-runtime-composition.md)
 for API-local inbound placement and runtime composition. ADR-0012 continues to
 govern the issuer and grant authority. Current-state documentation is updated
@@ -271,8 +300,8 @@ after an accepted design becomes effective.
 - Hosted ChatGPT private connection, metadata mirror, callback and incremental
   scope behavior remain unverified. Do not add client registration mechanisms,
   secrets or an identity protocol as a workaround without appropriate authority.
-- The production classification contract, standard versus host-specific
-  challenge selection and final masking presentation need review.
+- The proposed production classification contract, any production use of the
+  hosted challenge profile, and final masking presentation need review.
 - Host UI consent and explicit intent are usability and security obligations.
   Platform approval and a valid bearer do not establish a natural-language
   user's request for a particular change.
@@ -284,5 +313,5 @@ after an accepted design becomes effective.
 Sequence the accepted authorization seam, adapter and protected-resource
 discovery, public application projections, and Apps packaging and host
 validation. Track deployment and activation verification against the separate
-accepted risk disposition. Review the proposed ADR and resolve hosted
+accepted risk disposition. Apply ADR-0013 and resolve hosted
 interoperability risks before Task Planning and formal Readiness.

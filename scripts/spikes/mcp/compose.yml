@@ -6,7 +6,7 @@ services:
     environment:
       POSTGRES_DB: iam_mcp_spike
       POSTGRES_USER: mcp_spike
-      POSTGRES_PASSWORD: mcp_spike
+      POSTGRES_PASSWORD: ${MCP_SPIKE_PG_PASSWORD:?Generate a disposable PostgreSQL password}
     ports:
       - "127.0.0.1::5432"
     tmpfs:

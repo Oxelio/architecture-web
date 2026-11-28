@@ -69,7 +69,7 @@ export function browser(issuer: string, sid: string) {
   };
 }
 
-async function protocolRedirect(response: Response) {
+function protocolRedirect(response: Response) {
   assert.equal(response.status, 303, "Expected a provider redirect");
   const value = response.headers.get("location");
   assert(value, "Provider sent a redirect location");
@@ -81,10 +81,7 @@ async function decisionRedirect(response: Response) {
   return location.parse(await response.json()).location;
 }
 
-export async function tokenRequest(
-  issuer: string,
-  data: Record<string, string>,
-) {
+export function tokenRequest(issuer: string, data: Record<string, string>) {
   return fetch(issuer + "/token", {
     method: "POST",
     redirect: "error",
@@ -111,10 +108,7 @@ export async function authorize(input: {
   const request = browser(issuer, sid);
   const state = randomBytes(24).toString("base64url");
   const metadata = await discoverAuthorizationServerMetadata(issuer);
-  assert(
-    metadata && metadata.issuer === issuer,
-    "The SDK discovered the exact issuer",
-  );
+  assert(metadata?.issuer === issuer, "The SDK discovered the exact issuer");
   const clientInformation = {
     client_id: publicId,
     token_endpoint_auth_method: "none",
