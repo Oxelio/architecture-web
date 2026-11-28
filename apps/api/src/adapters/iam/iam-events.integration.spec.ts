@@ -14,10 +14,16 @@ import {
   createDelegatedRevocationFact,
   createDelegatedWithdrawalFact,
   createIamSecurityEvent,
+  DelegatedAuthorization,
 } from "@architecture/iam/application";
-import { UserEntity } from "@architecture/iam/domain";
+import {
+  AuthorizationGrant,
+  ClientApplication,
+  UserEntity,
+} from "@architecture/iam/domain";
 import {
   KyselyAccountDeletionAdapter,
+  KyselyDelegatedAuthorizationAdapter,
   KyselyIamUnitOfWorkAdapter,
   KyselySecurityConfigurationAdapter,
   KyselyUserAdapter,
@@ -2198,6 +2204,98 @@ describe.skipIf(!databaseUrl || !redisUrl)(
           destination: null,
         });
       }
+    });
+
+    it("keeps delegated access revoked when mandatory email fails for a verified recipient who opted out", async () => {
+      const accountId = randomUUID();
+      await createIamRecipient(accountId);
+      const resource = {
+        id: "synthetic",
+        uri: "https://resource.example.test/",
+        permissions: [{ code: "read", description: "Read" }],
+      };
+      const registered = ClientApplication.register(
+        randomUUID(),
+        "Synthetic client",
+      );
+      if (!registered.success) {
+        throw new Error(registered.error.code);
+      }
+      const client = ClientApplication.rehydrate({
+        ...registered.value.state,
+        enabled: true,
+        policies: [
+          { resourceId: resource.id, required: ["read"], optional: [] },
+        ],
+      });
+      const store = new KyselyDelegatedAuthorizationAdapter(
+        db as never,
+        (trx) => new KyselyOutboxWriterAdapter(trx as never),
+      );
+      const target = {
+        accountId,
+        clientId: client.state.id,
+        resourceId: resource.id,
+      };
+      const grant = AuthorizationGrant.authorize(target, ["read"], new Date());
+      await store.write(null, (tx) => tx.saveClient(client, accountId));
+      await store.write(accountId, (tx) => tx.saveGrant(grant));
+      const authority = new DelegatedAuthorization([resource]);
+      const admit = () =>
+        store.read((reader) =>
+          authority.admit(reader, {
+            credential: {
+              ...target,
+              grantId: grant.state.id,
+              entitlements: grant.state.permissions,
+            },
+            intendedResourceId: resource.id,
+            permission: "read",
+            scope: ["read"],
+          }),
+        );
+      await db
+        .insertInto("notification_preferences")
+        .values({
+          user_id: accountId,
+          channel: "email",
+          enabled: false,
+          updated_at: new Date(),
+        })
+        .execute();
+      expect(await admit()).toMatchObject({ success: true });
+      await store.write(accountId, (tx) =>
+        tx.saveGrantRestriction(grant.revoke(new Date()), "revocation"),
+      );
+      const worker = new OutboxWorker(
+        outbox,
+        new IntegrationEventRouter([recipientHandler(["email"])]),
+        { error: vi.fn() },
+      );
+      expect(await worker.drain(1)).toBe(1);
+      expect(
+        await db
+          .selectFrom("notifications")
+          .select(["recipient_id", "type"])
+          .executeTakeFirstOrThrow(),
+      ).toEqual({
+        recipient_id: accountId,
+        type: "iam.delegated-grants-revoked",
+      });
+      const send = vi.fn().mockRejectedValue(new Error("Email unavailable"));
+      await new DeliverPendingNotificationsUseCase(
+        notifications,
+        [{ channel: "email", send }],
+        recipientDirectory(),
+      ).execute();
+      expect(send).toHaveBeenCalledOnce();
+      expect(
+        await db
+          .selectFrom("notification_deliveries")
+          .select("status")
+          .executeTakeFirstOrThrow(),
+      ).toEqual({ status: "failed" });
+      expect(await admit()).toMatchObject({ success: false });
     });
 
     it("rolls back aggregate and outbox together, then retries using fresh aggregate state", async () => {
