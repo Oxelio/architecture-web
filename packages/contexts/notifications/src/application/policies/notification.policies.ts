@@ -15,33 +15,35 @@ export interface NotificationPolicy {
   readonly mandatory?: boolean;
 }
 
+function delegatedNotificationPolicy(
+  title: string,
+  message: string,
+): NotificationPolicy {
+  return {
+    severity: "warning",
+    title,
+    message,
+    action: "view_account",
+    userChannels: ["email"],
+    mandatory: true,
+  };
+}
+
 export const notificationPolicies: Readonly<
   Record<string, NotificationPolicy>
 > = {
-  "iam.delegated-grant-created": {
-    severity: "warning",
-    title: "Connected application authorized",
-    message: "You granted an application access to your account.",
-    action: "view_account",
-    userChannels: ["email"],
-    mandatory: true,
-  },
-  "iam.delegated-grant-extended": {
-    severity: "warning",
-    title: "Connected application access expanded",
-    message: "You granted additional permissions to a connected application.",
-    action: "view_account",
-    userChannels: ["email"],
-    mandatory: true,
-  },
-  "iam.delegated-grants-revoked": {
-    severity: "warning",
-    title: "Connected application access revoked",
-    message: "One or more applications lost access to your account.",
-    action: "view_account",
-    userChannels: ["email"],
-    mandatory: true,
-  },
+  "iam.delegated-grant-created": delegatedNotificationPolicy(
+    "Connected application authorized",
+    "You granted an application access to your account.",
+  ),
+  "iam.delegated-grant-extended": delegatedNotificationPolicy(
+    "Connected application access expanded",
+    "You granted additional permissions to a connected application.",
+  ),
+  "iam.delegated-grants-revoked": delegatedNotificationPolicy(
+    "Connected application access revoked",
+    "One or more applications lost access to your account.",
+  ),
   "iam.sessions-revoked": {
     severity: "warning",
     title: "Sessions revoked",
