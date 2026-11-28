@@ -258,7 +258,11 @@ export async function buildManualOAuthClient(options: ClientOptions) {
         path: "/",
       });
     }
-    return reply.type("text/html; charset=utf-8").send(dashboard(session));
+    // A no-referrer form navigation sends Origin: null, which the POST guard rejects.
+    return reply
+      .header("Referrer-Policy", "strict-origin")
+      .type("text/html; charset=utf-8")
+      .send(dashboard(session));
   });
 
   app.post("/authorize", (request, reply) => {

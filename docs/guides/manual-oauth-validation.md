@@ -52,6 +52,24 @@ Use these exact hostnames. They keep issuer cookies separate from the test clien
 - Use the second enabled client for account-wide revocation or public identity checks. For sign-out and MFA continuation, begin from a profile signed out of Architecture Web, then complete the real sign-in and MFA flow when prompted. The client reports denial or cancellation when the issuer returns that outcome.
 - Check the Web notifications page and Mailpit for the account’s eligible notifications. Allow the background workers time to drain the Outbox and delivery queue. Use the administration audit page for evidence and the account profile for export and erasure.
 
+## Run the browser form regression
+
+The automated browser test clicks the harness forms over loopback HTTPS. It
+checks the exact Origin on authorization, admission, and refresh requests and
+verifies that a cross-origin form receives HTTP 403. Repository CI uses Chrome.
+To run it locally with Brave and the OpenSSL bundled with Git for Windows, set
+the paths to those executables and run the focused test from the repository root.
+
+```powershell
+$env:MANUAL_OAUTH_BROWSER = 'C:/Program Files/BraveSoftware/Brave-Browser/Application/brave.exe'
+$env:MANUAL_OAUTH_OPENSSL = 'C:/Program Files/Git/usr/bin/openssl.exe'
+pnpm --filter api test test/manual-oauth/browser.spec.ts
+Remove-Item Env:MANUAL_OAUTH_BROWSER, Env:MANUAL_OAUTH_OPENSSL
+```
+
+The test starts its own fixture and browser profile. It requires neither
+the Compose services nor a change to the OS trust store.
+
 ## Clean up
 
 1. Stop the launcher with **Ctrl+C**.

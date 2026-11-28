@@ -34,6 +34,7 @@ async function fixture() {
         host,
         cookie,
         origin: from,
+        "sec-fetch-site": "same-origin",
         "content-type": "application/x-www-form-urlencoded",
       },
       payload: new URLSearchParams(body).toString(),
@@ -63,8 +64,12 @@ it("restricts host and form origin and keeps browser state separate from credent
     /^__Host-manual-oauth=.*Path=\/; HttpOnly; Secure; SameSite=Lax$/u,
   );
   expect(session.headers["cache-control"]).toBe("no-store");
+  expect(session.headers["referrer-policy"]).toBe("strict-origin");
   expect((await app.inject("/")).statusCode).toBe(400);
   expect((await post("/authorize", {}, issuer)).statusCode).toBe(403);
+  for (const path of ["/authorize", "/admit", "/refresh"]) {
+    expect((await post(path, {}, "null")).statusCode).toBe(403);
+  }
 
   await post("/authorize", {});
   expect((await show()).body).toContain(
@@ -76,7 +81,8 @@ it("restricts host and form origin and keeps browser state separate from credent
   expect((await show()).body).toContain("Choose a credential slot");
   const state = await start("client<one>");
   expect((await show()).body).toContain("client&lt;one&gt;");
-  await receive({ state: "unrelated", code: "example-code" });
+  const rejected = await receive({ state: "unrelated", code: "example-code" });
+  expect(rejected.headers["referrer-policy"]).toBe("no-referrer");
   expect((await show()).body).toContain("The callback does not match");
   await receive({ state, error: "access_denied" });
   expect((await show()).body).toContain(

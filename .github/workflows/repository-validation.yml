@@ -106,6 +106,8 @@ jobs:
         run: pnpm lint
 
       - name: Test with coverage and real IAM integration
+        env:
+          MANUAL_OAUTH_BROWSER: /usr/bin/google-chrome
         run: pnpm ci:test:integration
 
       - name: Test CI tooling with native Node coverage
