@@ -31,6 +31,11 @@ const administratorRevocations = new Set([
   "client_policy_changed",
   "account_suspended",
 ]);
+const revocationReasons = {
+  administrator: administratorRevocations,
+  user: userRevocations,
+  anonymous: new Set(["recovery_password_replaced"]),
+};
 
 function uuid(value: unknown): value is string {
   return typeof value === "string" && isUuid(value);
@@ -41,10 +46,10 @@ function code(value: unknown): value is string {
     typeof value === "string" &&
     value.length <= 128 &&
     Boolean(value.trim()) &&
-    !Array.from(value).some(
-      (character) =>
-        character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127,
-    )
+    Array.from(value).every((character) => {
+      const point = character.codePointAt(0) ?? 0;
+      return point >= 32 && point !== 127;
+    })
   );
 }
 
@@ -56,112 +61,111 @@ function invalid(): never {
   throw new Error("Invalid delegated authorization audit fact");
 }
 
-export function readDelegatedAuditFact(event: IntegrationEvent) {
-  if (!(delegatedAuditTopics as readonly string[]).includes(event.topic)) {
-    return undefined;
+function matchesActor(
+  actorType: unknown,
+  actorId: unknown,
+  subjectId: string,
+): actorType is keyof typeof revocationReasons {
+  switch (actorType) {
+    case "anonymous":
+      return actorId === undefined;
+    case "administrator":
+      return uuid(actorId);
+    case "user":
+      return actorId === subjectId;
+    default:
+      return false;
   }
+}
 
+function readContext(event: IntegrationEvent) {
   const { actorType, actorId, subjectId } = event.context;
-  const {
-    userId,
-    operationId,
-    clientId,
-    grantId,
-    resourceId,
-    permissions,
-    kind,
-    revision,
-    reason,
-    affectedGrantCount,
-  } = event.payload;
   if (
-    !uuid(event.eventId) ||
-    !Number.isFinite(event.occurredAt.getTime()) ||
-    !uuid(operationId) ||
     !uuid(subjectId) ||
     !exactKeys(event.context, ["actorType", "actorId", "subjectId"]) ||
-    (actorType !== "anonymous" &&
-      actorType !== "administrator" &&
-      actorType !== "user") ||
-    !(actorType === "anonymous"
-      ? actorId === undefined
-      : actorType === "administrator"
-        ? uuid(actorId)
-        : actorType === "user" && actorId === subjectId)
+    !matchesActor(actorType, actorId, subjectId)
   ) {
     invalid();
   }
-  const context = {
+  return {
     actorType,
     subjectId,
     ...(typeof actorId === "string" && { actorId }),
   } as const;
+}
 
-  if (event.topic === "iam.delegated-client-changed") {
-    if (
-      actorType !== "administrator" ||
-      actorId !== subjectId ||
-      !uuid(clientId) ||
-      event.aggregateId !== clientId ||
-      typeof kind !== "string" ||
-      !clientChanges.has(kind) ||
-      typeof revision !== "number" ||
-      !Number.isSafeInteger(revision) ||
-      revision < 0 ||
-      !exactKeys(event.payload, ["operationId", "clientId", "kind", "revision"])
-    ) {
-      invalid();
-    }
-    return { context, metadata: { operationId, clientId, kind, revision } };
-  }
-
-  if (userId !== subjectId) {
+function clientMetadata(
+  event: IntegrationEvent,
+  context: ReturnType<typeof readContext>,
+  operationId: string,
+) {
+  const { clientId, kind, revision } = event.payload;
+  if (
+    context.actorType !== "administrator" ||
+    context.actorId !== context.subjectId ||
+    !uuid(clientId) ||
+    event.aggregateId !== clientId ||
+    typeof kind !== "string" ||
+    !clientChanges.has(kind) ||
+    typeof revision !== "number" ||
+    !Number.isSafeInteger(revision) ||
+    revision < 0 ||
+    !exactKeys(event.payload, ["operationId", "clientId", "kind", "revision"])
+  ) {
     invalid();
   }
-  if (event.topic === "iam.delegated-grants-revoked") {
-    if (
-      event.aggregateId !== subjectId ||
-      typeof reason !== "string" ||
-      !(actorType === "administrator"
-        ? administratorRevocations.has(reason)
-        : actorType === "user"
-          ? userRevocations.has(reason)
-          : reason === "recovery_password_replaced") ||
-      typeof affectedGrantCount !== "number" ||
-      !Number.isSafeInteger(affectedGrantCount) ||
-      affectedGrantCount < 1 ||
-      (clientId !== undefined && !uuid(clientId)) ||
-      (resourceId !== undefined && !code(resourceId)) ||
-      (grantId !== undefined &&
-        (!uuid(grantId) ||
-          !clientId ||
-          !resourceId ||
-          affectedGrantCount !== 1)) ||
-      !exactKeys(event.payload, [
-        "operationId",
-        "userId",
-        "reason",
-        "affectedGrantCount",
-        "clientId",
-        "resourceId",
-        "grantId",
-      ])
-    ) {
-      invalid();
-    }
-    return {
-      context,
-      metadata: {
-        operationId,
-        reason,
-        affectedGrantCount,
-        ...(clientId && { clientId }),
-        ...(resourceId && { resourceId }),
-        ...(grantId && { grantId }),
-      },
-    };
-  }
+  return { operationId, clientId, kind, revision };
+}
 
+function revocationMetadata(
+  event: IntegrationEvent,
+  context: ReturnType<typeof readContext>,
+  operationId: string,
+) {
+  const { clientId, grantId, resourceId, reason, affectedGrantCount } =
+    event.payload;
+  if (
+    event.aggregateId !== context.subjectId ||
+    typeof reason !== "string" ||
+    !revocationReasons[context.actorType].has(reason) ||
+    typeof affectedGrantCount !== "number" ||
+    !Number.isSafeInteger(affectedGrantCount) ||
+    affectedGrantCount < 1 ||
+    (clientId !== undefined && !uuid(clientId)) ||
+    (resourceId !== undefined && !code(resourceId)) ||
+    (grantId !== undefined &&
+      (!uuid(grantId) ||
+        !clientId ||
+        !resourceId ||
+        affectedGrantCount !== 1)) ||
+    !exactKeys(event.payload, [
+      "operationId",
+      "userId",
+      "reason",
+      "affectedGrantCount",
+      "clientId",
+      "resourceId",
+      "grantId",
+    ])
+  ) {
+    invalid();
+  }
+  return {
+    operationId,
+    reason,
+    affectedGrantCount,
+    ...(clientId && { clientId }),
+    ...(resourceId && { resourceId }),
+    ...(grantId && { grantId }),
+  };
+}
+
+function grantMetadata(
+  event: IntegrationEvent,
+  actorType: keyof typeof revocationReasons,
+  operationId: string,
+) {
+  const { clientId, grantId, resourceId, permissions } = event.payload;
   const hasPermissions = event.topic !== "iam.delegated-grant-created";
   const keys = ["operationId", "userId", "grantId", "clientId", "resourceId"];
   if (
@@ -188,13 +192,36 @@ export function readDelegatedAuditFact(event: IntegrationEvent) {
     invalid();
   }
   return {
-    context,
-    metadata: {
-      operationId,
-      grantId,
-      clientId,
-      resourceId,
-      ...(hasPermissions && { permissions }),
-    },
+    operationId,
+    grantId,
+    clientId,
+    resourceId,
+    ...(hasPermissions && { permissions }),
   };
+}
+
+export function readDelegatedAuditFact(event: IntegrationEvent) {
+  if (!(delegatedAuditTopics as readonly string[]).includes(event.topic)) {
+    return undefined;
+  }
+  const { operationId, userId } = event.payload;
+  if (
+    !uuid(event.eventId) ||
+    !Number.isFinite(event.occurredAt.getTime()) ||
+    !uuid(operationId)
+  ) {
+    invalid();
+  }
+  const context = readContext(event);
+  if (event.topic === "iam.delegated-client-changed") {
+    return { context, metadata: clientMetadata(event, context, operationId) };
+  }
+  if (userId !== context.subjectId) {
+    invalid();
+  }
+  const metadata =
+    event.topic === "iam.delegated-grants-revoked"
+      ? revocationMetadata(event, context, operationId)
+      : grantMetadata(event, context.actorType, operationId);
+  return { context, metadata };
 }

@@ -2039,6 +2039,35 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       );
       const notification = recipientHandler(["email"]);
       const router = new IntegrationEventRouter([audit, notification]);
+      const invalidFacts = [
+        { ...grouped, eventId: "invalid" },
+        { ...grouped, occurredAt: new Date(Number.NaN) },
+        { ...grouped, payload: { ...grouped.payload, operationId: "" } },
+        { ...grouped, context: { ...grouped.context, actorType: "unknown" } },
+        { ...grouped, context: { ...grouped.context, actorType: "anonymous" } },
+        {
+          ...grouped,
+          context: { ...grouped.context, actorId: administratorId },
+        },
+        {
+          ...grouped,
+          payload: { ...grouped.payload, userId: administratorId },
+        },
+        { ...grouped, payload: { ...grouped.payload, reason: "unknown" } },
+        { ...grouped, payload: { ...grouped.payload, affectedGrantCount: 0 } },
+        {
+          ...facts[2],
+          payload: { ...facts[2].payload, permissions: ["write", "write"] },
+        },
+        {
+          ...facts[2],
+          payload: { ...facts[2].payload, permissions: ["\u0000"] },
+        },
+      ];
+      for (const fact of invalidFacts) {
+        await expect(audit.handle(fact)).rejects.toThrow("fact");
+        await expect(notification.handle(fact)).rejects.toThrow("fact");
+      }
       for (const fact of facts) {
         await expect(router.dispatch({ ...fact, version: 2 })).rejects.toThrow(
           "version",

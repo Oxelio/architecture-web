@@ -57,7 +57,7 @@ export class KyselyNotificationRepositoryAdapter extends NotificationRepository 
         ...new Set(
           operationKey ? [sourceEventId, operationKey] : [sourceEventId],
         ),
-      ].sort();
+      ].sort((left, right) => left.localeCompare(right, "en"));
       const consumption = await transaction
         .insertInto("notification_consumptions")
         .values(

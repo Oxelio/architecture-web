@@ -13,7 +13,7 @@ type Change =
   | { kind: "one"; id: string; application: string }
   | { kind: "permission"; id: string; code: string; description: string };
 
-export function ConnectedApplications({ userId }: { userId: string }) {
+export function ConnectedApplications({ userId }: { readonly userId: string }) {
   const { t, i18n } = useTranslation();
   const client = useQueryClient();
   const key = ["connected-applications", userId];
@@ -24,12 +24,14 @@ export function ConnectedApplications({ userId }: { userId: string }) {
   });
   const [confirmation, setConfirmation] = useState<Change | null>(null);
   const change = useMutation({
-    mutationFn: (action: Change) =>
-      action.kind === "permission"
-        ? withdrawConnectedPermission(action.id, action.code)
-        : revokeConnectedApplication(
-            action.kind === "one" ? action.id : undefined,
-          ),
+    mutationFn: (action: Change) => {
+      if (action.kind === "permission") {
+        return withdrawConnectedPermission(action.id, action.code);
+      }
+      return revokeConnectedApplication(
+        action.kind === "one" ? action.id : undefined,
+      );
+    },
     onSuccess: async () => {
       setConfirmation(null);
       await client.invalidateQueries({ queryKey: key });
@@ -39,14 +41,32 @@ export function ConnectedApplications({ userId }: { userId: string }) {
     change.reset();
     setConfirmation(action);
   }
+  function confirmationText(action: Change) {
+    switch (action.kind) {
+      case "all":
+        return t("connectedApps.confirmAll");
+      case "one":
+        return t("connectedApps.confirmOne", {
+          application: action.application,
+        });
+      case "permission":
+        return t("connectedApps.confirmPermission", {
+          permission: action.description,
+        });
+    }
+  }
 
   return (
     <section className="space-y-4 rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
       <h2 className="text-xl font-semibold">{t("connectedApps.title")}</h2>
-      {apps.isPending && <p role="status">{t("common.loading")}</p>}
+      {apps.isPending && (
+        <output className="block">{t("common.loading")}</output>
+      )}
       {apps.isError && <p role="alert">{t("connectedApps.loadError")}</p>}
       {apps.data?.length === 0 && <p>{t("connectedApps.empty")}</p>}
-      {change.isSuccess && <p role="status">{t("connectedApps.saved")}</p>}
+      {change.isSuccess && (
+        <output className="block">{t("connectedApps.saved")}</output>
+      )}
       {change.isError && <p role="alert">{t("connectedApps.changeError")}</p>}
       {apps.data?.map((app) => (
         <article
@@ -125,17 +145,7 @@ export function ConnectedApplications({ userId }: { userId: string }) {
       )}
       {confirmation && (
         <div className="space-y-3 rounded-2xl border border-slate-700 p-4">
-          <p role="status">
-            {confirmation.kind === "all"
-              ? t("connectedApps.confirmAll")
-              : confirmation.kind === "one"
-                ? t("connectedApps.confirmOne", {
-                    application: confirmation.application,
-                  })
-                : t("connectedApps.confirmPermission", {
-                    permission: confirmation.description,
-                  })}
-          </p>
+          <output className="block">{confirmationText(confirmation)}</output>
           <div className="flex gap-3">
             <button
               type="button"

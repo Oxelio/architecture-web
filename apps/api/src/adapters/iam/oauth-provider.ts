@@ -256,6 +256,7 @@ export function createOAuthProvider(
         if (tx.serverError) {
           throw new Error("OAuth provider failed");
         }
+        const denied = context.status >= 400 || tx.protocolError;
         if (
           context.status >= 400 &&
           context.body &&
@@ -264,14 +265,10 @@ export function createOAuthProvider(
         ) {
           context.body = { error: context.body.error };
         }
-        if (
-          context.res.destroyed ||
-          ((context.status >= 400 || tx.protocolError) && !tx.replay)
-        ) {
+        if (context.res.destroyed || (denied && !tx.replay)) {
           throw rollback;
         }
-        request.denied =
-          tx.replay && (context.status >= 400 || tx.protocolError);
+        request.denied = denied;
       });
     } catch (error) {
       if (error === rollback && !context.res.destroyed) {

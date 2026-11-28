@@ -415,6 +415,7 @@ export {
   type ClientChangeKind,
 } from "./delegated-authorization/client-administration.js";
 export type {
+  ConnectedAuthorization,
   DelegatedAuthorizationApplication,
   DelegatedAuthorizationDependencies,
   DelegatedAuthorizationError,

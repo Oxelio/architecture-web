@@ -29,11 +29,24 @@ function code(value: unknown): value is string {
     typeof value === "string" &&
     value.length <= 128 &&
     Boolean(value.trim()) &&
-    !Array.from(value).some(
-      (character) =>
-        character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127,
-    )
+    Array.from(value).every((character) => {
+      const point = character.codePointAt(0) ?? 0;
+      return point >= 32 && point !== 127;
+    })
   );
+}
+
+function matchesActor(actorType: unknown, actorId: unknown, subjectId: string) {
+  switch (actorType) {
+    case "user":
+      return actorId === subjectId;
+    case "administrator":
+      return uuid(actorId);
+    case "anonymous":
+      return actorId === undefined;
+    default:
+      return false;
+  }
 }
 
 export function readDelegatedNotification(event: IntegrationEvent) {
@@ -65,11 +78,7 @@ export function readDelegatedNotification(event: IntegrationEvent) {
     !uuid(operationId) ||
     !requiredActor ||
     actorType !== requiredActor ||
-    !(actorType === "user"
-      ? actorId === userId
-      : actorType === "administrator"
-        ? uuid(actorId)
-        : actorId === undefined) ||
+    !matchesActor(actorType, actorId, userId) ||
     Object.keys(event.context).some(
       (key) => !["actorType", "actorId", "subjectId"].includes(key),
     )

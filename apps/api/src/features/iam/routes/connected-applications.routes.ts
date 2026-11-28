@@ -1,4 +1,5 @@
 import type {
+  ConnectedAuthorization,
   DelegatedAuthorizationError,
   IamApplication,
 } from "@architecture/iam/application";
@@ -25,6 +26,22 @@ function failure(
   code: DelegatedAuthorizationError["code"],
 ) {
   return reply.code(status[code]).send({ error: { code } });
+}
+
+function projectGrant(grant: ConnectedAuthorization) {
+  return {
+    id: grant.id,
+    applicationName: grant.applicationName,
+    resourceId: grant.resourceId,
+    permissions: grant.permissions.map((code) => ({
+      code,
+      description:
+        grant.permissionDescriptions.find((item) => item.code === code)
+          ?.description ?? code,
+      required: grant.requiredPermissions.includes(code),
+    })),
+    authorizedAt: grant.authorizedAt.toISOString(),
+  };
 }
 
 export function buildConnectedApplicationsRoutes(
@@ -81,20 +98,7 @@ export function buildConnectedApplicationsRoutes(
         return reply.send({
           data: result.value
             .filter((grant) => !grant.revokedAt)
-            .map((grant) => ({
-              id: grant.id,
-              applicationName: grant.applicationName,
-              resourceId: grant.resourceId,
-              permissions: grant.permissions.map((code) => ({
-                code,
-                description:
-                  grant.permissionDescriptions.find(
-                    (item) => item.code === code,
-                  )?.description ?? code,
-                required: grant.requiredPermissions.includes(code),
-              })),
-              authorizedAt: grant.authorizedAt.toISOString(),
-            })),
+            .map(projectGrant),
         });
       },
     );

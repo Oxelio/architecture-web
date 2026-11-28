@@ -147,14 +147,15 @@ function App() {
             <Route
               path="/profile/connected-applications"
               element={
-                user ? (
+                !isLoading &&
+                (user ? (
                   <ConnectedApplications
                     key={user.userId}
                     userId={user.userId}
                   />
-                ) : isLoading ? null : (
+                ) : (
                   <Navigate to="/signin" replace />
-                )
+                ))
               }
             />
             <Route

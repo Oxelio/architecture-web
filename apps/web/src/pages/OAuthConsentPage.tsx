@@ -63,7 +63,7 @@ export function OAuthConsentPage() {
   return <ConsentInteraction key={uid} uid={uid} />;
 }
 
-function ConsentInteraction({ uid }: { uid: string }) {
+function ConsentInteraction({ uid }: { readonly uid: string }) {
   const { t } = useTranslation();
   const [choices, setChoices] = useState<string[]>([]);
   const prompt = useQuery({
@@ -95,7 +95,9 @@ function ConsentInteraction({ uid }: { uid: string }) {
             : t("delegatedConsent.unavailable")}
         </p>
       )}
-      {prompt.isPending && <p role="status">{t("common.loading")}</p>}
+      {prompt.isPending && (
+        <output className="block">{t("common.loading")}</output>
+      )}
       {consent?.phase === "login" && (
         <button
           type="button"

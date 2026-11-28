@@ -192,90 +192,108 @@ type Denial =
   | "consent_rejected"
   | "protocol_denied";
 
+async function auditDenial(
+  events: SecurityEventRecorder | undefined,
+  request: FastifyRequest,
+  reason: Denial,
+  accountId?: string,
+) {
+  try {
+    await events?.record(
+      "iam.delegated-authorization-denied",
+      "denied",
+      {
+        actorType: accountId ? "user" : "anonymous",
+        ...(accountId && { actorId: accountId, subjectId: accountId }),
+        correlationId: String(request.id),
+      },
+      { reason },
+    );
+  } catch {
+    request.log.warn(
+      { requestId: String(request.id) },
+      "Delegated authorization audit failed",
+    );
+  }
+}
+
+function rejectedConsent(input: z.infer<typeof decision>): Denial {
+  if ("deny" in input) {
+    return "consent_denied";
+  }
+  if ("cancel" in input) {
+    return "consent_cancelled";
+  }
+  return "consent_rejected";
+}
+
 export function buildOAuthRoutes(
   oauth: OAuthProvider,
   events?: SecurityEventRecorder,
 ): FastifyPluginAsync {
   return async (app) => {
     const issuer = new URL(oauth.issuer);
-    async function auditDenial(
-      request: FastifyRequest,
-      reason: Denial,
-      accountId?: string,
-    ) {
-      try {
-        await events?.record(
-          "iam.delegated-authorization-denied",
-          "denied",
-          {
-            actorType: accountId ? "user" : "anonymous",
-            ...(accountId && { actorId: accountId, subjectId: accountId }),
-            correlationId: String(request.id),
-          },
-          { reason },
-        );
-      } catch {
-        request.log.warn(
-          { requestId: String(request.id) },
-          "Delegated authorization audit failed",
-        );
-      }
-    }
     app.addHook("onRequest", async (request, reply) => {
       reply.header("Cache-Control", "no-store");
       reply.header("Referrer-Policy", "no-referrer");
       if (`${request.protocol}:` !== issuer.protocol) {
-        await auditDenial(request, "invalid_request");
+        await auditDenial(events, request, "invalid_request");
         return reply.status(400).send({ error: "invalid_request" });
       }
-      if (protocolRoutes.has(request.routeOptions.url ?? "")) {
-        const path = new URL(request.url, oauth.issuer);
-        if (!validProtocolTarget(path, oauth.issuer)) {
-          await auditDenial(request, "invalid_request");
-          return reply.status(400).send({ error: "invalid_request" });
-        }
-        const raw = request.raw;
-        // Provider-generated resume URLs use Koa's request host.
-        raw.headers.host = issuer.host;
-        delete raw.headers["x-forwarded-host"];
-        if (request.method === "POST" && !boundTokenBody(raw)) {
-          return reply.status(413).send({ error: "invalid_request" });
-        }
-        const sid =
-          path.pathname === "/token"
-            ? undefined
-            : request.cookies[SESSION_COOKIE_NAME];
-        if (path.pathname === "/auth" && raw.headers.cookie) {
-          const providerSession = oauth.provider.cookieName("session");
-          raw.headers.cookie = raw.headers.cookie
-            .split(";")
-            .filter(
-              (cookie) =>
-                ![providerSession, `${providerSession}.sig`].includes(
-                  cookie.trim().split("=")[0] ?? "",
-                ),
-            )
-            .join(";");
-        }
-        reply.hijack();
-        // CORS is deliberately unavailable on the issuer endpoints.
-        reply.raw.setHeader("Cache-Control", "no-store");
-        reply.raw.setHeader("Referrer-Policy", "no-referrer");
-        const outcome = await oauth.protocol(
-          raw,
-          reply.raw,
-          performance.now() + oauthRequestBudget,
-          sid,
+      if (!protocolRoutes.has(request.routeOptions.url ?? "")) {
+        return;
+      }
+      const path = new URL(request.url, oauth.issuer);
+      if (!validProtocolTarget(path, oauth.issuer)) {
+        await auditDenial(events, request, "invalid_request");
+        return reply.status(400).send({ error: "invalid_request" });
+      }
+      const raw = request.raw;
+      // Provider-generated resume URLs use Koa's request host.
+      raw.headers.host = issuer.host;
+      delete raw.headers["x-forwarded-host"];
+      if (request.method === "POST" && !boundTokenBody(raw)) {
+        return reply.status(413).send({ error: "invalid_request" });
+      }
+      const sid =
+        path.pathname === "/token"
+          ? undefined
+          : request.cookies[SESSION_COOKIE_NAME];
+      if (path.pathname === "/auth" && raw.headers.cookie) {
+        const providerSession = oauth.provider.cookieName("session");
+        raw.headers.cookie = raw.headers.cookie
+          .split(";")
+          .filter(
+            (cookie) =>
+              ![providerSession, `${providerSession}.sig`].includes(
+                cookie.trim().split("=")[0] ?? "",
+              ),
+          )
+          .join(";");
+      }
+      reply.hijack();
+      // CORS is deliberately unavailable on the issuer endpoints.
+      reply.raw.setHeader("Cache-Control", "no-store");
+      reply.raw.setHeader("Referrer-Policy", "no-referrer");
+      const outcome = await oauth.protocol(
+        raw,
+        reply.raw,
+        performance.now() + oauthRequestBudget,
+        sid,
+      );
+      if (outcome.denied) {
+        await auditDenial(
+          events,
+          request,
+          "protocol_denied",
+          outcome.accountId,
         );
-        if (outcome.denied) {
-          await auditDenial(request, "protocol_denied", outcome.accountId);
-        }
-        if (reply.raw.statusCode >= 500) {
-          request.log.warn(
-            { requestId: String(request.id) },
-            "Delegated OAuth request failed",
-          );
-        }
+      }
+      if (reply.raw.statusCode >= 500) {
+        request.log.warn(
+          { requestId: String(request.id) },
+          "Delegated OAuth request failed",
+        );
       }
     });
 
@@ -310,7 +328,7 @@ export function buildOAuthRoutes(
       async handler(request, reply) {
         const { uid } = request.params;
         if (!identifier.test(uid)) {
-          await auditDenial(request, "invalid_request");
+          await auditDenial(events, request, "invalid_request");
           return reply.status(400).send({ error: "invalid_request" });
         }
         const post = request.method === "POST";
@@ -320,11 +338,11 @@ export function buildOAuthRoutes(
           (request.headers.origin !== oauth.issuer ||
             !request.headers["content-type"]?.startsWith("application/json"))
         ) {
-          await auditDenial(request, "origin_rejected");
+          await auditDenial(events, request, "origin_rejected");
           return reply.status(403).send({ error: "access_denied" });
         }
         if (post && !input.success) {
-          await auditDenial(request, "invalid_request");
+          await auditDenial(events, request, "invalid_request");
           return reply.status(400).send({ error: "invalid_request" });
         }
         let accountId: string | undefined;
@@ -425,19 +443,13 @@ export function buildOAuthRoutes(
                 publicClientId: details.params["client_id"],
               });
               if ("error" in result) {
-                if ("deny" in input.data) {
-                  denial = "consent_denied";
-                } else if ("cancel" in input.data) {
-                  denial = "consent_cancelled";
-                } else {
-                  denial = "consent_rejected";
-                }
+                denial = rejectedConsent(input.data);
               }
               return continueProtocol(result);
             },
           );
           if (denial) {
-            await auditDenial(request, denial, accountId);
+            await auditDenial(events, request, denial, accountId);
           }
           return reply.send(
             "location" in response
@@ -450,7 +462,12 @@ export function buildOAuthRoutes(
             error instanceof errors.SessionNotFound ||
             error instanceof errors.AccessDenied
           ) {
-            await auditDenial(request, "interaction_rejected", accountId);
+            await auditDenial(
+              events,
+              request,
+              "interaction_rejected",
+              accountId,
+            );
             return reply.status(403).send({ error: "access_denied" });
           }
           request.log.warn(
