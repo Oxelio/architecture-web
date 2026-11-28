@@ -102,6 +102,12 @@ const localizedCopy = {
     disabled: ["Désactivée", "Disabled"],
     empty: ["Aucune application enregistrée.", "No registered applications."],
     saved: ["Application enregistrée.", "Application saved."],
+    success: {
+      rename: ["Nom de l’application enregistré.", "Application name saved."],
+      configure: ["Configuration enregistrée.", "Configuration saved."],
+      enable: ["Application activée.", "Application enabled."],
+      disable: ["Application désactivée.", "Application disabled."],
+    },
     rename: ["Enregistrer le nom", "Save name"],
     redirectUris: [
       "URI de redirection, une par ligne",

@@ -1,4 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { CheckCircle2, CircleAlert } from "lucide-react";
 import { type SubmitEvent, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -20,6 +21,60 @@ const button =
 const queryKey = ["admin-delegated-clients"];
 type CriticalChange = Exclude<DelegatedClientCommand, { kind: "rename" }>;
 type Access = "unavailable" | "required" | "optional";
+type Operation = DelegatedClientCommand["kind"] | "register";
+interface Notice {
+  readonly operation: Operation | "list";
+  readonly error: boolean;
+  readonly key: string;
+}
+
+function compareExact(left: string, right: string) {
+  return (
+    left.localeCompare(right, "en") ||
+    Number(left > right) - Number(left < right)
+  );
+}
+
+function configurationSignature(
+  redirectUris: readonly string[],
+  policies: readonly DelegatedClientPolicy[],
+) {
+  return JSON.stringify([
+    redirectUris.toSorted(compareExact),
+    policies
+      .map(({ resourceId, required, optional }) => ({
+        resourceId,
+        required: required.toSorted(compareExact),
+        optional: optional.toSorted(compareExact),
+      }))
+      .sort((left, right) => compareExact(left.resourceId, right.resourceId)),
+  ]);
+}
+
+function ClientFeedback({ notice }: Readonly<{ notice: Notice }>) {
+  const { t } = useTranslation();
+  const layout =
+    "flex w-full items-start gap-2 rounded-xl border px-3 py-2 text-sm";
+  if (notice.error) {
+    return (
+      <p
+        role="alert"
+        className={`${layout} border-rose-500/40 bg-rose-950/30 text-rose-200`}
+      >
+        <CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+        {t(notice.key)}
+      </p>
+    );
+  }
+  return (
+    <output
+      className={`${layout} border-emerald-500/30 bg-emerald-950/30 text-emerald-100`}
+    >
+      <CheckCircle2 className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+      {t(notice.key)}
+    </output>
+  );
+}
 
 export function AdminDelegatedClients() {
   const { t } = useTranslation();
@@ -30,10 +85,13 @@ export function AdminDelegatedClients() {
   const [publicId, setPublicId] = useState("");
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState<{ error: boolean; key: string }>();
+  const [notice, setNotice] = useState<Notice>();
   const submitting = useRef(false);
 
-  async function perform(action: () => Promise<DelegatedClient>) {
+  async function perform(
+    operation: Operation,
+    action: () => Promise<DelegatedClient>,
+  ) {
     if (submitting.current) {
       return false;
     }
@@ -47,7 +105,14 @@ export function AdminDelegatedClients() {
       setRegistrationOpen(false);
       setPublicId("");
       setName("");
-      setNotice({ error: false, key: "delegatedClients.saved" });
+      setNotice({
+        operation,
+        error: false,
+        key:
+          operation === "register"
+            ? "delegatedClients.saved"
+            : `delegatedClients.success.${operation}`,
+      });
       return true;
     } catch (error) {
       const code =
@@ -59,7 +124,11 @@ export function AdminDelegatedClients() {
         await queryClient.invalidateQueries({ queryKey });
         setSelected(undefined);
       }
-      setNotice({ error: true, key: `delegatedClients.errors.${code}` });
+      setNotice({
+        operation: code === "revision_conflict" ? "list" : operation,
+        error: true,
+        key: `delegatedClients.errors.${code}`,
+      });
       return false;
     } finally {
       submitting.current = false;
@@ -98,17 +167,25 @@ export function AdminDelegatedClients() {
       </div>
       {query.isPending && <p>{t("common.loading")}</p>}
       {query.isError && (
-        <p role="alert">{t("delegatedClients.errors.unexpected")}</p>
+        <ClientFeedback
+          notice={{
+            operation: "list",
+            error: true,
+            key: "delegatedClients.errors.unexpected",
+          }}
+        />
       )}
-      {notice && (
-        <p role={notice.error ? "alert" : "status"}>{t(notice.key)}</p>
-      )}
+      {notice &&
+        (notice.operation === "list" ||
+          (notice.operation === "register" && !registrationOpen)) && (
+          <ClientFeedback notice={notice} />
+        )}
       {registrationOpen && (
         <form
           className="grid gap-3 md:grid-cols-2"
           onSubmit={(event) => {
             event.preventDefault();
-            void perform(() =>
+            void perform("register", () =>
               registerDelegatedClient({ publicId, displayName: name }),
             );
           }}
@@ -138,6 +215,11 @@ export function AdminDelegatedClients() {
           <button className={button} type="submit" disabled={busy}>
             {t("delegatedClients.createDisabled")}
           </button>
+          {notice?.operation === "register" && (
+            <div className="md:col-span-2">
+              <ClientFeedback notice={notice} />
+            </div>
+          )}
         </form>
       )}
       {!registrationOpen && query.data && (
@@ -178,8 +260,10 @@ export function AdminDelegatedClients() {
               client={selected}
               resources={query.data.resources}
               busy={busy}
+              notice={notice}
+              clearNotice={() => setNotice(undefined)}
               save={(command, confirmation) =>
-                perform(() =>
+                perform(command.kind, () =>
                   changeDelegatedClient(
                     selected.id,
                     selected.revision,
@@ -200,11 +284,15 @@ function ClientEditor({
   client,
   resources,
   busy,
+  notice,
+  clearNotice,
   save,
 }: Readonly<{
   client: DelegatedClient;
   resources: DelegatedResource[];
   busy: boolean;
+  notice: Notice | undefined;
+  clearNotice: () => void;
   save: (
     command: DelegatedClientCommand,
     confirmation?: { password: string; mfaCode?: string },
@@ -218,6 +306,18 @@ function ClientEditor({
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
   const [explicit, setExplicit] = useState(false);
+  const redirectUris = uris
+    .split(/\r?\n/u)
+    .map((uri) => uri.trim())
+    .filter(Boolean);
+  const configurationChanged =
+    configurationSignature(redirectUris, policies) !==
+    configurationSignature(client.redirectUris, client.policies);
+
+  function review(change: CriticalChange) {
+    clearNotice();
+    setConfirmation(change);
+  }
 
   function updatePolicy(
     resourceId: string,
@@ -321,6 +421,9 @@ function ClientEditor({
           />
           {t("delegatedClients.explicit")}
         </label>
+        {notice?.operation === confirmation.kind && (
+          <ClientFeedback notice={notice} />
+        )}
         <div className="flex gap-2">
           <button
             className={button}
@@ -334,6 +437,7 @@ function ClientEditor({
             type="button"
             disabled={busy}
             onClick={() => {
+              clearNotice();
               setConfirmation(undefined);
               setPassword("");
               setCode("");
@@ -375,6 +479,7 @@ function ClientEditor({
         >
           {t("delegatedClients.rename")}
         </button>
+        {notice?.operation === "rename" && <ClientFeedback notice={notice} />}
       </form>
       <label className="block">
         {t("delegatedClients.redirectUris")}
@@ -431,21 +536,16 @@ function ClientEditor({
         </fieldset>
       ))}
       {!resources.length && <p>{t("delegatedClients.noResources")}</p>}
+      {notice &&
+        ["configure", "enable", "disable"].includes(notice.operation) && (
+          <ClientFeedback notice={notice} />
+        )}
       <div className="flex flex-wrap gap-2">
         <button
           className={button}
           type="button"
-          disabled={busy}
-          onClick={() =>
-            setConfirmation({
-              kind: "configure",
-              redirectUris: uris
-                .split(/\r?\n/u)
-                .map((uri) => uri.trim())
-                .filter(Boolean),
-              policies,
-            })
-          }
+          disabled={busy || !configurationChanged}
+          onClick={() => review({ kind: "configure", redirectUris, policies })}
         >
           {t("delegatedClients.configure")}
         </button>
@@ -458,7 +558,7 @@ function ClientEditor({
               (!client.redirectUris.length || !client.policies.length))
           }
           onClick={() =>
-            setConfirmation({ kind: client.enabled ? "disable" : "enable" })
+            review({ kind: client.enabled ? "disable" : "enable" })
           }
         >
           {t(

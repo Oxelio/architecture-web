@@ -358,6 +358,113 @@ function fieldFeedback(name: string) {
 }
 
 describe("approved client administration", () => {
+  it("reviews only an actual redirect or permission change and resets after save", async () => {
+    const resource = {
+      id: "synthetic",
+      uri: "https://resource.example.test/account",
+      permissions: [
+        { code: "read", description: "Read" },
+        { code: "write", description: "Write" },
+      ],
+    };
+    const old = {
+      id: "client-id",
+      publicId: "synthetic-client",
+      displayName: "Synthetic app",
+      enabled: true,
+      revision: 7,
+      redirectUris: [
+        "https://client.example.test/callback-A",
+        "https://client.example.test/callback-a",
+      ],
+      policies: [
+        { resourceId: resource.id, required: ["read"], optional: ["write"] },
+      ],
+    };
+    const newUri = "https://client.example.test/callback-B";
+    const updated = { ...old, revision: 8, redirectUris: [newUri] };
+    fetchApi
+      .mockResolvedValueOnce(
+        Response.json({ data: { clients: [old], resources: [resource] } }),
+      )
+      .mockResolvedValueOnce(Response.json({ data: updated }))
+      .mockResolvedValueOnce(
+        Response.json({ data: { clients: [updated], resources: [resource] } }),
+      );
+    await render(<AdminDelegatedClients />);
+    await vi.waitFor(() =>
+      expect(container.textContent).toContain(old.displayName),
+    );
+    await click('button[aria-pressed="false"]');
+    const reviewButton = () =>
+      Array.from(container.querySelectorAll("button")).find(
+        (entry) => entry.textContent?.trim() === "Review configuration",
+      );
+    expect(reviewButton()?.disabled).toBe(true);
+    await enter(
+      "textarea",
+      `  ${old.redirectUris[1]} \n\n ${old.redirectUris[0]} `,
+    );
+    expect(reviewButton()?.disabled).toBe(true);
+    const write = Array.from(
+      container.querySelectorAll<HTMLSelectElement>("fieldset select"),
+    ).at(1);
+    if (!write) {
+      throw new Error("Missing optional permission field");
+    }
+    async function choose(value: string) {
+      await act(() => {
+        write.value = value;
+        write.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+    }
+    await choose("required");
+    expect(reviewButton()?.disabled).toBe(false);
+    await choose("optional");
+    expect(reviewButton()?.disabled).toBe(true);
+    expect(fetchApi).toHaveBeenCalledTimes(1);
+    await enter("textarea", newUri);
+    expect(reviewButton()?.disabled).toBe(false);
+    await clickButton("Review configuration");
+    await enter('input[type="password"]', loginPassword);
+    await click('input[type="checkbox"]');
+    await submit();
+    await expectFeedback("output", "Configuration saved.");
+    expect(reviewButton()?.disabled).toBe(true);
+    expect(fetchApi).toHaveBeenNthCalledWith(
+      2,
+      expect.stringMatching(/\/client-id\/change$/u),
+      expect.objectContaining({
+        body: JSON.stringify({
+          expectedRevision: 7,
+          command: {
+            kind: "configure",
+            redirectUris: [newUri],
+            policies: old.policies,
+          },
+          confirmation: { password: loginPassword },
+        }),
+      }),
+    );
+  });
+
+  it("places registration errors inside the registration form", async () => {
+    fetchApi
+      .mockResolvedValueOnce(
+        Response.json({ data: { clients: [], resources: [] } }),
+      )
+      .mockResolvedValueOnce(
+        failure("delegated_clients.public_id_conflict", 409),
+      );
+    await render(<AdminDelegatedClients />);
+    await clickButton("Register an application");
+    await enter("form label:nth-of-type(1) input", "existing-client");
+    await enter("form label:nth-of-type(2) input", "Synthetic app");
+    await submit();
+    await expectFeedback("form [role='alert']", "already");
+    expect(container.querySelector("output")).toBeNull();
+  });
+
   it("shows the permanent effect and submits only the confirmed operation at the selected revision", async () => {
     const old = {
       id: "client-id",
@@ -394,8 +501,11 @@ describe("approved client administration", () => {
     await click('input[type="checkbox"]');
     await submit();
     await expectFeedback(
-      '[role="alert"]',
+      'form [role="alert"]',
       "The confirmation was refused or expired.",
+    );
+    expect(element('form [role="alert"] svg').getAttribute("aria-hidden")).toBe(
+      "true",
     );
     expect(fetchApi).toHaveBeenNthCalledWith(
       2,
@@ -411,13 +521,15 @@ describe("approved client administration", () => {
     );
     expect(element<HTMLInputElement>('input[type="password"]').value).toBe("");
     await changeLocale("fr");
-    expect(element('[role="alert"]').textContent).toContain(
+    expect(element('form [role="alert"]').textContent).toContain(
       "La confirmation a été refusée ou a expiré.",
     );
     await enter('input[type="password"]', loginPassword);
     await click('input[type="checkbox"]');
     await submit();
-    await expectFeedback('[role="status"]', "Application enregistrée.");
+    await expectFeedback("output", "Application désactivée.");
+    expect(element("output svg").getAttribute("aria-hidden")).toBe("true");
+    expect(container.querySelector('[role="alert"]')).toBeNull();
     expect(container.textContent).toContain("Désactivée");
   });
 
@@ -446,7 +558,7 @@ describe("approved client administration", () => {
     await enter("form label:nth-of-type(1) input", "synthetic-client");
     await enter("form label:nth-of-type(2) input", "Synthetic app");
     await submit();
-    await expectFeedback('[role="status"]', "Application saved.");
+    await expectFeedback("output", "Application saved.");
     expect(fetchApi).toHaveBeenNthCalledWith(
       2,
       expect.stringMatching(/\/admin\/delegated-clients$/u),
