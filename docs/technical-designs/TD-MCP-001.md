@@ -30,7 +30,9 @@ This design relies on the [Human Functional Approval](https://github.com/Oxelio/
 and evaluates the [existing technical exploration](https://github.com/Oxelio/architecture-web/issues/214#issuecomment-7245252497).
 The [maintainer's D01–D08 decision](https://github.com/Oxelio/architecture-web/issues/214#issuecomment-7249814824)
 accepts the orientations subject to targeted verification and applicable gates.
-This design remains Proposed while material hosted outcomes are open.
+This design remains Proposed for independent review. The bounded hosted
+experiment is closed. Section 15 records the demonstrated behavior and
+sections 18–19 identify what remains to be decided or validated.
 
 ## 1. Authorized behavior and constraints
 
@@ -267,9 +269,12 @@ same canonical route. No client-controlled mode and no dual challenges. Do not
 add a production compatibility exception until evidence identifies the exact
 host and boundary that need it. The raw pinned SDK response emits per-tool
 `_meta.securitySchemes` without a top-level mirror. The current OpenAI guide
-uses that nested field and documents tool-result linking. Confirm linking and
-incremental behavior on the target host with the actual descriptor before
-adding any variation.
+uses that nested field and documents tool-result linking. The hosted HTTP
+pilot connected and called protected tools. Its recoverable 403 reached a host
+reconnect prompt, which the host labelled as expiry even though the read
+credential was still usable. The resulting authorization request included
+unrelated scopes. Review compatibility at that boundary. The evidence does
+not establish that a tool-result answer would improve either outcome.
 [OpenAI authentication guide](https://developers.openai.com/plugins/build/auth)
 
 ## 15. Validation strategy
@@ -278,45 +283,52 @@ adding any variation.
 
 The [standalone test](../../scripts/spikes/mcp/feasibility.test.mts) exercises
 the real Fastify, OAuth, PostgreSQL and Redis composition over loopback TLS.
-Hosted observations come from the [recorded closeout](https://github.com/Oxelio/architecture-web/issues/214#issuecomment-7249684968)
-at `7a70a1ecbd1039c56061b6d27643685b6723e963`. Maintainer acceptance of that
-campaign records its disposition. The evidence below identifies its coverage.
+The earlier [hosted closeout](https://github.com/Oxelio/architecture-web/issues/214#issuecomment-7249684968)
+records initial linkage with the previous all-scopes configuration. The
+[bounded HTTP pilot](https://github.com/Oxelio/architecture-web/issues/214#issuecomment-7257671165)
+used candidate `48abefd9f602a50662caab3b4eed0d8df344a3a3` and the corrected
+minimal metadata. It ended at the maintainer's direction. Here, PASS applies
+to the listed check and does not complete the referenced acceptance criterion.
 
-| Check and SF trace                                                               | Result  | Evidence and limit                                                                                                                                                                                                                                                                                                    |
-| -------------------------------------------------------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Shared OAuth query handling                                                      | PASS    | [Provider integration suite](../../apps/api/src/adapters/iam/oauth-provider.integration.spec.ts) reaches the existing browser/session binding path with repeated unsupported keys and rejects duplicate recognized keys, including empty and percent-encoded cases.                                                   |
-| Local HTTP and tool-result envelopes (AC-09, AC-10)                              | PASS    | Exact discovery and scoped 401/403 challenges, denial without recovery, dependency timeout without a challenge, and octet-stream 415.                                                                                                                                                                                 |
-| Local minimal bootstrap and targeted extension (AC-01, AC-08, AC-09)             | PASS    | The pinned SDK selects preference read from real discovery without a scope override. It also connects via the HTTP 401, completes real browser consent and reads preferences. A 403 step-up adds only the requested account permission to read. Separate grant tests cover write, denial and partial consent.         |
-| Local data, desired-state operation and views (AC-02–04, AC-06–12)               | PASS    | Account isolation, masked/date-only projection, preference defaults, repeat/readback, refresh and revocation. Controlled Chromium Apps rendering checks read-only state, explicit click and text readback, including safe refusal of a stale write after withdrawal.                                                  |
-| ChatGPT linking in the previous pilot (part of AC-01)                            | PASS    | Real consent and code exchange succeeded after the shared unknown-parameter fix; earlier preflight rejected `ui_locales`. The host requested all advertised permissions in the recorded run. Token rotation and successful MCP HTTP traffic were observed. The aggregate cannot identify a protected tool's outcome.  |
-| ChatGPT minimal bootstrap in the previous pilot (AC-08)                          | FAIL    | The previous all-scopes discovery profile produced an authorization request with all three scopes. It is historical comparison evidence only. The corrected pilot publishes only preference read as the initial scope.                                                                                                |
-| Pinned Inspector CLI as second OAuth client (AC-13)                              | FAIL    | Pre-authorized text calls passed locally. Its executable rejects a configured HTTPS callback, while current IAM client policy requires HTTPS. The CLI cannot supply a compatible full OAuth journey under this profile.                                                                                               |
-| Hosted HTTP versus tool-result recovery and targeted scopes (AC-08–10)           | BLOCKED | Compare discovery/linking and mid-tool extension using fresh connections and an explicitly authorized synthetic ingress window.                                                                                                                                                                                       |
-| Hosted protected read, intent and Apps/stale experience (AC-01, AC-06, AC-10–13) | BLOCKED | Require a visible protected tool result and controlled readback of state. Exercise request versus recommendation, refusal/cancel, and read-only versus writable views.                                                                                                                                                |
-| Second client OAuth qualification on loopback (part of AC-13)                    | PASS    | Inspector Web 2.17.0 selected preference read automatically, completed real browser login and consent through its exact pre-registered HTTPS callback and exchanged the code. Its authenticated session returned the protected read-only preferences. Scope and callback were verified from the actual OAuth request. |
-| VS Code as an alternative second client                                          | NOT RUN | [VS Code's URL-handler flow](https://github.com/microsoft/vscode/blob/main/src/vs/workbench/api/common/extHostAuthentication.ts) sends `https://vscode.dev/redirect` and S256. Its desktop loopback callback can be HTTP. Source compatibility of the HTTPS flow does not establish an executed compatible build.     |
-| Definitive policy, runtime and activation validation (including AC-05)           | NOT RUN | Verify mandatory notification and Audit policy under real composition, full error/privacy matrix, localization and accessibility, and the separate deployment and activation gates.                                                                                                                                   |
+| Check and SF trace                                                                                              | Result  | Evidence and limit                                                                                                                                                                                                                                 |
+| --------------------------------------------------------------------------------------------------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Shared OAuth query handling                                                                                     | PASS    | The [provider integration suite](../../apps/api/src/adapters/iam/oauth-provider.integration.spec.ts) ignores repeated unsupported keys and rejects duplicates of recognized keys, including empty and percent-encoded cases.                       |
+| Local HTTP and tool-result envelopes (AC-09, AC-10)                                                             | PASS    | Scoped 401/403 challenges, policy refusal without recovery, dependency timeout without a challenge, and octet-stream 415.                                                                                                                          |
+| Local minimal bootstrap and targeted extension (AC-01, AC-08, AC-09)                                            | PASS    | The pinned SDK follows real discovery without a scope override, completes browser consent and reads preferences. A 403 step-up adds only account read to the existing scope. Separate local grant tests cover write, denial and partial consent.   |
+| Local own-account data, desired state and views (AC-02–04, AC-06–12)                                            | PASS    | Isolation, masked/date-only projection, defaults, repeat/readback, refresh, revocation, and controlled read-only, writable and stale Apps behavior.                                                                                                |
+| Hosted linking and partial consent (AC-01, AC-08, AC-09)                                                        | PASS    | Exact registered public client and HTTPS callback, issuer and resource binding, S256 and a read-only grant. Successful code exchanges and refreshes returned only the selected preference-read scope.                                              |
+| Hosted preferences and read-only Apps/text (AC-01, AC-04, AC-08, AC-11)                                         | PASS    | Protected tool results and the maintainer's observed UI show email, Slack and SMS defaults with `canChange=false`. No write was sent or persisted.                                                                                                 |
+| Hosted automatic minimal bootstrap (D04, AC-08)                                                                 | FAIL    | Minimal metadata and challenge were in place. The first hosted OAuth request still included all three scopes. The test prescribed no scope override. Host configuration was not inspected independently.                                           |
+| Hosted recoverable HTTP operation challenge (D03, AC-09)                                                        | PASS    | `get_my_account` received `403 insufficient_scope` with only `account.read`. The initial preference grant remained usable and the account summary was not disclosed.                                                                               |
+| Hosted targeted scope extension and client feedback (D04, AC-08, AC-10)                                         | FAIL    | The UI labelled the missing permission an expired connection. Reconnect started OAuth and requested all three scopes, including unrelated write permission. The host's scope-selection cause is unobserved.                                        |
+| Hosted OAuth refusal and existing permission (AC-08, AC-09)                                                     | PASS    | Refusal returned `access_denied` and left the read-only grant intact. A protected preference read succeeded afterward.                                                                                                                             |
+| Hosted cancellation, explicit mutation/refusal, writable or stale Apps, and revocation (AC-06, AC-07, AC-09–11) | NOT RUN | The maintainer ended the pilot before these cases. Pilot teardown is closure evidence only.                                                                                                                                                        |
+| Hosted tool-result comparison                                                                                   | NOT RUN | The standard HTTP path linked, called the protected tool and reached first-party consent for recovery. The second envelope was not exercised.                                                                                                      |
+| Second client OAuth and protected read (part of AC-13)                                                          | PASS    | Inspector Web 2.17.0 automatically selected read on loopback, completed consent and exchange with a registered HTTPS callback, and returned a protected read. Inspector CLI requires an HTTP callback and is incompatible with the issuer profile. |
+| Complete private acceptance with two clients (AC-13)                                                            | BLOCKED | Read feasibility is demonstrated in both clients. The hosted scope and feedback mismatch needs an explicit disposition. Hosted write and stale-authority behavior still need validation.                                                           |
+| Definitive policy, runtime and activation validation (including AC-05)                                          | NOT RUN | Verify notification and Audit semantics under the production composition, the full error/privacy matrix, localization, accessibility, deployment and activation.                                                                                   |
 
-Empty binary probes got HTTP 415 locally and at ingress. The prior hosted
-client continued using OAuth metadata and JSON. Keep content-type validation.
-An OpenID discovery probe received 403 at ingress while RFC 8414 discovery
-worked. The source of two prior aggregate JSON 400 responses was unobserved.
+Earlier empty binary probes received HTTP 415 locally and at ingress. The
+bound HTTP pilot also observed 415 alongside successful JSON MCP traffic.
+Request type and compatibility constraints remain unchanged. The earlier
+hosted run also probed OpenID discovery and proceeded with RFC 8414 discovery.
 
-### Required human validation
+### Remaining validation
 
-Use the [targeted experiment and evidence sheet](../../scripts/spikes/mcp/pilot.md#targeted-hosted-experiment).
-Begin with an HTTP-only pilot run and a new private ChatGPT connection. Test
-minimal linking, one confirmed protected read, and one targeted extension.
-Compare the same journey under the tool-result envelope when the HTTP path
-fails to link or extend, or when the two behaviors cannot yet be attributed.
-Record the actual challenge boundary, automatic versus explicitly configured
-scope selection, and requested and granted permissions. Use fresh connections
-and no host-supplied scope override for the automatic bootstrap run. If the UI
-requires an explicit scope, label that run separately. Verify Apps parity and stale authorization plus the negative
-intent cases before supporting hosted write. Keep a second client's
-credentials and sessions separate. Record an observed failure if the host
-forces unrelated scopes, cannot use the approved OAuth profile or cannot
-support explicit intent. Escalate functional conflicts to the functional owner.
+Retain the [targeted checklist](../../scripts/spikes/mcp/pilot.md#targeted-hosted-experiment)
+for fresh, bounded synthetic verification. Reuse the existing successful
+link, protected read, read-only view and refusal evidence. If the design review
+needs to distinguish the transport envelope from the host's scope selection,
+compare only the failed bootstrap and extension cases against the tool-result
+envelope. Verify the actual requested and granted scopes, error presentation
+and retry bounds. Do not use an unrelated optional permission as a workaround.
+
+The validation plan must cover OAuth cancellation, intent without a mutation,
+explicit single-channel write and cancelled or refused write, rendered
+write/read parity, withdrawal, stale controls and hosted revoked access.
+Keep the second client's recorded loopback qualification and preserve the
+remaining AC-13 acceptance coverage. Any new external fixture window needs
+its own authorization.
 
 Definitive validation expands this evidence to IAM admission compatibility and
 one evaluation, token lifecycle, isolation, consent and recovery, locks and
@@ -351,30 +363,43 @@ after an accepted design becomes effective.
 
 ## 18. Risks and unresolved technical decisions
 
-- Hosted linking worked previously with full consent. Minimal bootstrap,
-  per-operation recovery and the required production challenge boundary remain
-  unresolved. Keep the standard reference profile and require direct evidence
-  for a host-specific tool-result mapping or descriptor variation.
-- Host intent, refusals, cancellation, Apps parity and stale UI in ChatGPT
-  require executable host evidence. The second client's loopback OAuth
-  qualification covers a protected read. It does not establish the complete
-  private experience across both clients or close AC-13.
-- Review the enriched IAM contract, especially empty effective scope, Audit
-  attribution and technical failure, together with existing callers and the
-  shared OAuth correction. SDK-version behavior and shared-runtime contention
-  remain risks. Freeze supported revisions, ingress budgets and operational
-  requirements at the applicable design and activation checkpoints.
-- Keep the standalone spike, locked test dependencies, loopback guide and
-  replayable evidence available for this review. Its provider-artifact access,
-  seeded policies, experimental challenge selection, temporary HTTPS setup and
-  React bridge fixture are feasibility scaffolding. Replace the pertinent
-  evidence with production-facing tests as definitive implementation proceeds.
-  Reassess retaining the standalone harness at that time.
+- The recommended reference remains standard HTTP. It supports the observed
+  link, protected read and permission recovery prompt, while current ChatGPT
+  scope selection and feedback do not satisfy the agreed least-scope and
+  distinguishable-outcome expectations. Review whether the host can honour
+  the existing policy through a supported configuration. Consider a
+  server-selected tool-result compatibility profile only if comparative
+  evidence isolates a benefit. Either profile consumes the same IAM decision.
+- If the available host cannot honour the approved experience, route the
+  compatibility disposition to the functional owner. Keep the incompatible
+  host capability disabled pending that decision and the applicable evidence.
+  A narrower activation does not satisfy the approved private experience or
+  AC-13 on its own. A scope change requires Human Functional Approval.
+- Require explicit-intent, refusal/cancellation and stale-authority evidence
+  before hosted write activation. Credentials, a working read and Apps
+  rendering do not attest intent. Do not introduce systematic first-party
+  step-up through this design.
+- Review the enriched IAM admission contract, especially empty effective scope,
+  Audit attribution and technical failures, with existing callers and the
+  separately reviewed OAuth correction. SDK-version behavior, shared-runtime
+  contention and the inherited Work #215 obligations remain relevant.
+- The standalone spike, locked test dependencies and guide remain the
+  reproducible evidence. Provider-artifact access and synthetic seeding stay
+  out of production. Replace the pertinent evidence with production-facing
+  tests during implementation and reassess retention of the standalone harness.
 
 ## 19. Task-planning inputs
 
-Sequence review of the standalone OAuth correction and the remaining hosted
-design evidence before formal Task Planning or Readiness. The eventual
-implementation dependencies are IAM admission, Fastify resource composition,
-tool contracts and static view integration. Review production activation
-obligations separately from integration and synthetic validation.
+The bounded exploration can close and the review of this Proposed Technical
+Design can proceed. Resolve or explicitly disposition the host compatibility
+finding under existing functional authority before treating the approved
+increment as executable. Independent review should assess the IAM decision
+seam and the selected transport mapping, confirm how the hosted mismatch
+will be handled, and distinguish validation gates from activation gates.
+
+Once the Technical Design resolves the material decisions, the implementation
+plan can sequence the IAM admission contract and compatibility tests, Fastify
+composition and discovery, tool contracts, Apps integration, and the acceptance
+and operational validation packages. Use the delivery profile to plan Tasks
+before the formal Readiness Review. Review code integration and real-account
+activation separately. This handoff does not establish a Readiness result.
