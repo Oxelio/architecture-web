@@ -2,9 +2,9 @@
 
 **Identifier:** TD-MCP-001
 
-**Artifact status:** Proposed
+**Artifact status:** Prepared for implementation
 
-**Content status:** Proposed
+**Content status:** Proposed Target (Work #214; not effective Current Truth)
 
 **Document type:** Technical Design
 
@@ -33,8 +33,11 @@ accepts the orientations subject to verification and applicable gates. The
 [independent Technical Design review](https://github.com/Oxelio/architecture-web/pull/227#pullrequestreview-6103445270)
 and the [maintainer's residual-risk acceptance](https://github.com/Oxelio/architecture-web/issues/214#issuecomment-7257852523)
 establish how to carry the remaining ChatGPT compatibility risk into definitive
-synthetic validation. Broad feasibility exploration is closed. This design
-remains Proposed for focused independent closure review.
+synthetic validation. Broad feasibility exploration is closed. The
+[independent closure review](https://github.com/Oxelio/architecture-web/pull/227#pullrequestreview-6103522583)
+found the design favorable for Task Planning at candidate
+`ee71945c528a2158ba8be580df45de78fc486a4f`, with no blocking design finding.
+Formal Readiness Review remains a separate gate before implementation.
 
 ## 1. Authorized behavior and constraints
 
@@ -473,9 +476,12 @@ and Work evidence links.
 
 ## 19. Task-planning inputs
 
-The six proposed execution boundaries below reference the design and its gates.
-Confirm the boundaries and native dependencies in Task Planning after focused
-independent closure review and before formal Readiness Review.
+The six execution boundaries below reference the design and its gates. The
+native Task plan under [Work #214](https://github.com/Oxelio/architecture-web/issues/214)
+records their dependencies. The functional and interoperability validation
+and operational security validation can proceed concurrently once the Apps
+experience is implemented. Coordinate their evidence at the synthetic and
+real-account activation gates in sections 15 and 18.
 
 | Execution boundary                            | Design references and sequencing                                                                                       |
 | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
@@ -486,9 +492,9 @@ independent closure review and before formal Readiness Review.
 | Functional and interoperability validation    | Sections 15 and 18. Exercise the composed tools and Apps on the definitive synthetic candidate and record AC evidence. |
 | Operational security and activation readiness | Sections 6, 11, 13, 15 and 18. Verify the composed runtime, independent-process evidence and activation safeguards.    |
 
-The closure review should verify the IAM admission classification and
-advisory snapshot, the limits and ownership of the compatibility disposition,
-and the separate readiness, integration and activation gates. The Task plan
-references this design and the approved functional owner. It does not need a
-new broad feasibility phase or an approved alternative protocol mapping to
-describe the reference implementation.
+The closure review confirmed the IAM admission classification and advisory
+snapshot, the limits and ownership of the compatibility disposition, and the
+separate readiness, integration and activation gates. The Task plan references
+this design and the approved functional owner. The reference implementation
+can be planned while any alternative protocol mapping remains conditional on
+the evidence and review required in section 18.
