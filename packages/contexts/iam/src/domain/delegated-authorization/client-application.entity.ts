@@ -10,6 +10,8 @@ export interface ProtectedResource {
   readonly id: string;
   readonly uri: string;
   readonly permissions: readonly ResourcePermission[];
+  /** When present, all clients of this resource use this exact required set. */
+  readonly requiredClientPermissions?: readonly string[];
 }
 
 export interface ClientResourcePolicy {
@@ -69,10 +71,14 @@ export class ClientApplication {
     }
     const codes = [...policy.required, ...policy.optional];
     const recognized = new Set(resource.permissions.map(({ code }) => code));
+    const required = resource.requiredClientPermissions;
     if (
       !codes.length ||
       new Set(codes).size !== codes.length ||
-      codes.some((code) => !recognized.has(code))
+      codes.some((code) => !recognized.has(code)) ||
+      (required !== undefined &&
+        (policy.required.length !== required.length ||
+          required.some((code) => !policy.required.includes(code))))
     ) {
       return undefined;
     }

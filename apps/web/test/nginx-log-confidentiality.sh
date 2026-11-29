@@ -26,7 +26,7 @@ docker network create "$network" >/dev/null
 
 # Use the built image to host a deliberately minimal, non-logging mock upstream.
 docker run --detach --name "$api" --network "$network" --network-alias api --entrypoint sh "$image" \
-  -c 'printf "pid /tmp/mock-nginx.pid;\nerror_log /dev/null crit;\nevents {}\nhttp { access_log off; server { listen 3000; location = /api/health { return 204; } location ~ ^/oauth/consent/[a-zA-Z0-9_-]+/decision$ { return 204; } location /api/ { return 404; } } }\n" >/tmp/mock-nginx.conf; nginx -c /tmp/mock-nginx.conf; while :; do sleep 3600; done' \
+  -c 'printf "pid /tmp/mock-nginx.pid;\nerror_log /dev/null crit;\nevents {}\nhttp { access_log off; server { listen 3000; location = /api/health { return 204; } location ~ ^/oauth/consent/[a-zA-Z0-9_-]+/decision$ { return 204; } location = /mcp { return 204; } location = /.well-known/oauth-protected-resource/mcp { return 204; } location /api/ { return 404; } } }\n" >/tmp/mock-nginx.conf; nginx -c /tmp/mock-nginx.conf; while :; do sleep 3600; done' \
   >/dev/null
 docker run --detach --name "$web" --network "$network" \
   --publish 127.0.0.1::8080 "$image" >/dev/null
@@ -76,6 +76,9 @@ check 200 "/assets/missing-$canary.js?token=$canary"
 check 204 "/api/health?token=$canary"
 check 200 "/oauth/consent/$canary"
 check 204 "/oauth/consent/$canary/decision"
+check 204 "/mcp?token=$canary"
+check 204 "/.well-known/oauth-protected-resource/mcp"
+check 200 "/mcp/$canary"
 # POST payloads are visible to the proxy but must not enter its access/error logs.
 post_status="$(curl --silent --max-time 5 --connect-timeout 2 \
   --output /dev/null --write-out '%{http_code}' \

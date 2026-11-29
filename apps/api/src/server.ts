@@ -93,6 +93,22 @@ export async function buildServer(
         buildOAuthRoutes(container.oauth, container.securityEvents),
       );
     }
+    if (container.mcp) {
+      if (!container.oauth || container.oauth.issuer !== container.mcp.issuer) {
+        throw new Error("Invalid MCP configuration");
+      }
+      const [{ buildMcpRoutes }, { oauthRequestBudget }] = await Promise.all([
+        import("#adapters/mcp/mcp.routes"),
+        import("#adapters/iam/oauth-provider"),
+      ]);
+      await app.register(
+        buildMcpRoutes(
+          container.mcp,
+          container.oauth.admitResource,
+          oauthRequestBudget,
+        ),
+      );
+    }
 
     // =========================
     // Routes registration

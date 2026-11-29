@@ -15,6 +15,7 @@ import {
 } from "@architecture/iam/application";
 import {
   ClientApplication,
+  type ProtectedResource,
   SessionEntity,
   UserIdentifierValueObject,
 } from "@architecture/iam/domain";
@@ -29,7 +30,10 @@ import {
   KyselyOutboxWriterAdapter,
   type MessagingDatabase,
 } from "@architecture/messaging-persistence-kysely";
-import fastify, { type FastifyInstance } from "fastify";
+import fastify, {
+  type FastifyInstance,
+  type FastifyPluginCallback,
+} from "fastify";
 import { Redis } from "ioredis";
 import { Kysely, PostgresDialect, sql } from "kysely";
 import { Migrator } from "kysely/migration";
@@ -37,16 +41,22 @@ import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
+import { buildMcpRoutes } from "#adapters/mcp/mcp.routes";
+import { createMcpResource } from "#adapters/mcp/mcp-resource";
 import { authPlugin } from "#app/auth";
 import { getAllMigrations } from "#app/scripts/migrations.provider";
+import { loadMcpOptions, mcpPath } from "#config/mcp.config";
 import type { OAuthOptions } from "#config/oauth.config";
 
 /* eslint-disable no-restricted-imports -- Share the test-only fixture without adding a runtime package import. */
 import { buildManualOAuthClient } from "../../../test/manual-oauth/client.js";
 import resource from "../../../test/manual-oauth/resource.json" with { type: "json" };
-/* eslint-enable no-restricted-imports */
 import { buildOAuthRoutes } from "./oauth.routes.js";
-import { createOAuthProvider, type OAuthProvider } from "./oauth-provider.js";
+import {
+  createOAuthProvider,
+  type OAuthProvider,
+  oauthRequestBudget,
+} from "./oauth-provider.js";
 
 const databaseUrl = process.env["IAM_INTEGRATION_DATABASE_URL"];
 const redisUrl = process.env["IAM_INTEGRATION_REDIS_URL"];
@@ -91,11 +101,15 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       trustProxy: false,
     };
 
-    async function start(options: OAuthOptions) {
-      const oauth = createOAuthProvider(options, store, sessions, [resource], {
+    async function start(
+      options: OAuthOptions,
+      resources: readonly ProtectedResource[] = [resource],
+      routes?: (oauth: OAuthProvider) => FastifyPluginCallback,
+    ) {
+      const oauth = createOAuthProvider(options, store, sessions, resources, {
         record,
       });
-      const app = fastify({ logger: false });
+      const app = fastify({ logger: false, trustProxy: options.trustProxy });
       hosts.push(app);
       await app.register(authPlugin, {
         resolveSession: {
@@ -107,8 +121,11 @@ describe.skipIf(!databaseUrl || !redisUrl)(
         sessionCookieName: "sid",
       });
       await app.register(buildOAuthRoutes(oauth, { record }));
+      if (routes) {
+        await app.register(routes(oauth));
+      }
       const address = await app.listen({ port: 0, host: "127.0.0.1" });
-      return { oauth, address };
+      return { oauth, address, app };
     }
 
     async function startPeer() {
@@ -212,7 +229,11 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       }
     });
 
-    async function fixture(required = ["read"], optional = ["write"]) {
+    async function fixture(
+      required = ["read"],
+      optional = ["write"],
+      targetResource = resource.id,
+    ) {
       const userId = UserIdentifierValueObject.generate();
       const accountId = userId.value;
       const created = ClientApplication.register(
@@ -242,7 +263,7 @@ describe.skipIf(!databaseUrl || !redisUrl)(
         enabled: true,
         revision: 1,
         redirectUris: [redirect],
-        policies: [{ resourceId: resource.id, required, optional }],
+        policies: [{ resourceId: targetResource, required, optional }],
       });
       await store.write(null, (writer) => writer.saveClient(client, accountId));
       async function newSession() {
@@ -257,7 +278,14 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       return { accountId, client, sid: await newSession(), newSession };
     }
 
-    function browser(sid?: string) {
+    function forwardedTls(publicIssuer: string): Record<string, string> {
+      const url = new URL(publicIssuer);
+      return url.protocol === "https:"
+        ? { host: url.host, "x-forwarded-proto": "https" }
+        : {};
+    }
+
+    function browser(sid?: string, server = runtime) {
       const cookies = new Map<string, string>();
       const scopedCookies = new Map<string, Map<string, string>>();
       if (sid) {
@@ -265,8 +293,12 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       }
       return {
         cookies,
-        async request(location: string, body?: object, origin = issuer) {
-          const url = new URL(location, issuer);
+        async request(
+          location: string,
+          body?: object,
+          origin = server.oauth.issuer,
+        ) {
+          const url = new URL(location, server.oauth.issuer);
           if (/^\/oauth\/consent\/[A-Za-z0-9_-]+$/u.test(url.pathname)) {
             url.pathname += "/decision";
           }
@@ -280,11 +312,12 @@ describe.skipIf(!databaseUrl || !redisUrl)(
             }
           }
           const response = await fetch(
-            runtime.address + url.pathname + url.search,
+            server.address + url.pathname + url.search,
             {
               redirect: "manual",
               method: body ? "POST" : "GET",
               headers: {
+                ...forwardedTls(server.oauth.issuer),
                 cookie: cookiePairs
                   .map(([key, value]) => `${key}=${value}`)
                   .join("; "),
@@ -328,15 +361,19 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       expect(typeof body.location).toBe("string");
       return body.location;
     }
-    function authorization(clientId: string) {
+    function authorization(
+      clientId: string,
+      targetResource = resource.uri,
+      scope = "read write",
+    ) {
       return (
         "/auth?" +
         new URLSearchParams({
           client_id: clientId,
           response_type: "code",
           redirect_uri: redirect,
-          scope: "read write",
-          resource: resource.uri,
+          scope,
+          resource: targetResource,
           code_challenge: challenge,
           code_challenge_method: "S256",
           state: "test-state",
@@ -474,10 +511,17 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       return code ?? "";
     }
 
-    function token(data: Record<string, string>, address = runtime.address) {
+    function token(
+      data: Record<string, string>,
+      address = runtime.address,
+      publicIssuer = issuer,
+    ) {
       return fetch(address + "/token", {
         method: "POST",
-        headers: { "content-type": "application/x-www-form-urlencoded" },
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          ...forwardedTls(publicIssuer),
+        },
         body: new URLSearchParams({ resource: resource.uri, ...data }),
       });
     }
@@ -534,6 +578,120 @@ describe.skipIf(!databaseUrl || !redisUrl)(
         ...overrides,
       });
     }
+
+    it("uses real IAM admission for protected MCP calls before and after OAuth revocation", async () => {
+      const publicIssuer = "https://mcp.example.test";
+      const mcp = createMcpResource(publicIssuer + mcpPath);
+      const oauthOptions = { ...keys, issuer: publicIssuer, trustProxy: true };
+      const options = loadMcpOptions(
+        JSON.stringify({
+          enabled: true,
+          resource: mcp.uri,
+          trustedProxyAddress: "127.0.0.1",
+        }),
+        oauthOptions,
+      );
+      if (!options) {
+        throw new Error("Expected test MCP configuration");
+      }
+      const execute = vi.fn().mockResolvedValue({
+        content: [{ type: "text", text: "Synthetic result" }],
+      });
+      const server = await start(oauthOptions, [mcp], (oauth) =>
+        buildMcpRoutes(options, oauth.admitResource, oauthRequestBudget, [
+          {
+            name: "get_notification_preferences",
+            description: "Synthetic read",
+            inputSchema: z.strictObject({}),
+            execute,
+          },
+          {
+            name: "get_my_account",
+            description: "Synthetic optional read",
+            inputSchema: z.strictObject({}),
+            execute,
+          },
+        ]),
+      );
+      const read = "notifications.preferences.read";
+      const optional = "account.read";
+      const { accountId, client, sid } = await fixture(
+        [read],
+        [optional],
+        mcp.id,
+      );
+      const publicId = client.state.publicId;
+      const user = browser(sid.value, server);
+      const code = await approve(
+        user,
+        await prompt(
+          publicId,
+          user,
+          authorization(publicId, mcp.uri, `${read} ${optional}`),
+        ),
+        [read],
+      );
+      const issued = await tokens(
+        await token(
+          {
+            resource: mcp.uri,
+            client_id: publicId,
+            grant_type: "authorization_code",
+            code,
+            code_verifier: verifier,
+            redirect_uri: redirect,
+          },
+          server.address,
+          publicIssuer,
+        ),
+      );
+      expect(issued.scope).toBe(read);
+      record.mockClear();
+      const call = (name: string) =>
+        server.app.inject({
+          method: "POST",
+          url: mcpPath,
+          remoteAddress: "127.0.0.1",
+          headers: {
+            ...forwardedTls(publicIssuer),
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            authorization: `Bearer ${issued.access_token}`,
+          },
+          payload: {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name },
+          },
+        });
+      expect((await call("get_notification_preferences")).statusCode).toBe(200);
+      expect(execute).toHaveBeenCalledExactlyOnceWith(
+        { accountId, advisoryPermissionGranted: false },
+        {},
+        { deadline: expect.any(Number), signal: expect.any(AbortSignal) },
+      );
+      const denied = await call("get_my_account");
+      expect(denied.statusCode).toBe(403);
+      expect(denied.headers["www-authenticate"]).toContain(
+        'error="insufficient_scope", scope="account.read"',
+      );
+      expect(record).toHaveBeenCalledExactlyOnceWith(
+        "iam.delegated-authorization-denied",
+        "denied",
+        { actorType: "user", actorId: accountId, subjectId: accountId },
+        { reason: "resource_admission_denied" },
+      );
+      await store.write(accountId, (writer) =>
+        writer.revokeAccountGrants(accountId),
+      );
+      const revoked = await call("get_notification_preferences");
+      expect(revoked.statusCode).toBe(401);
+      expect(revoked.headers["www-authenticate"]).toContain(
+        `error="invalid_token", scope="${read}"`,
+      );
+      expect(execute).toHaveBeenCalledOnce();
+    });
 
     it("classifies real OAuth admissions, evaluates legacy callers once and records only safe denial evidence", async () => {
       const { accountId, sid, client } = await fixture();

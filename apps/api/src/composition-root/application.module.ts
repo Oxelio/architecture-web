@@ -52,8 +52,10 @@ import {
 import { IamAuditAccessAdapter } from "#adapters/audit/iam-audit-access.adapter";
 import { Sha256AuditPseudonymizerAdapter } from "#adapters/audit/sha256-audit-pseudonymizer.adapter";
 import type { OAuthProvider } from "#adapters/iam/oauth-provider";
+import { createMcpResource } from "#adapters/mcp/mcp-resource";
 import { IamNotificationRecipientDirectoryAdapter } from "#adapters/notifications/iam-notification-recipient-directory.adapter";
 import { loadConfig } from "#config/app.config";
+import { loadMcpOptions, type McpOptions } from "#config/mcp.config";
 import { loadOAuthOptions } from "#config/oauth.config";
 
 import { startBackgroundPolling } from "./background-polling.js";
@@ -70,6 +72,7 @@ export interface ApplicationModule {
   readonly notifications: NotificationsApplication;
   readonly outboxWorker: OutboxWorker;
   readonly oauth?: OAuthProvider | undefined;
+  readonly mcp?: McpOptions | undefined;
   readonly webOrigin: string;
 
   dispose(): Promise<void>;
@@ -85,6 +88,16 @@ export async function buildApplicationModule(
     process.env["DELEGATED_OAUTH_CONFIG"],
     process.env["TRUST_PROXY"] === "true",
   );
+  const mcp = loadMcpOptions(process.env["MCP_CONFIG"], oauth);
+  const mcpResource = mcp && createMcpResource(mcp.resourceUri);
+  if (
+    mcpResource &&
+    delegatedResources.some(
+      ({ id, uri }) => id === mcpResource.id || uri === mcpResource.uri,
+    )
+  ) {
+    throw new Error("Invalid MCP configuration");
+  }
 
   const db = createDatabase(config.database);
   let disconnectRedis: (() => void) | undefined;
@@ -124,7 +137,9 @@ export async function buildApplicationModule(
         recoveryUrl: config.smtp.recoveryUrl,
         deletionCancellationUrl: config.smtp.deletionCancellationUrl,
         oauth,
-        delegatedResources,
+        delegatedResources: mcpResource
+          ? [...delegatedResources, mcpResource]
+          : delegatedResources,
       },
     );
     const deliveries: NotificationDelivery[] = [
@@ -222,6 +237,7 @@ export async function buildApplicationModule(
       notifications,
       outboxWorker,
       oauth: iamModule.oauth,
+      mcp,
       webOrigin,
 
       async dispose() {

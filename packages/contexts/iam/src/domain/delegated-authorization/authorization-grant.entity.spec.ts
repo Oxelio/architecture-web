@@ -48,6 +48,42 @@ describe("delegated authorization aggregates", () => {
     }
   });
 
+  it("applies an exact required set for a resource that defines a client baseline", () => {
+    const resource: ProtectedResource = {
+      id: "resource",
+      uri: "https://resource.example.test/",
+      requiredClientPermissions: ["read"],
+      permissions: [
+        { code: "read", description: "Read" },
+        { code: "optional-one", description: "First optional permission" },
+        { code: "optional-two", description: "Second optional permission" },
+      ],
+    };
+    const client = ClientApplication.register("public-client", "Application");
+    if (!client.success) {
+      throw new Error("Expected registration");
+    }
+    for (const required of [
+      [],
+      ["read"],
+      ["read", "optional-two"],
+      ["optional-two"],
+    ]) {
+      const policy = {
+        resourceId: resource.id,
+        required,
+        optional: ["optional-one"],
+      };
+      const configured = ClientApplication.rehydrate({
+        ...client.value.state,
+        policies: [policy],
+      });
+      expect(configured.policyFor(resource)).toEqual(
+        required.length === 1 && required[0] === "read" ? policy : undefined,
+      );
+    }
+  });
+
   it("preserves unaffected permissions and gives regranted permissions new generations", () => {
     const first = AuthorizationGrant.authorize(target, ["read", "write"], now);
     const restricted = first.withdraw("write", ["read"], now);
