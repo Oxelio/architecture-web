@@ -41,11 +41,18 @@ const decision = z.union([
   z.strictObject({ selected: z.array(z.string()).max(100) }),
 ]);
 
-function validAuthorization(query: URLSearchParams) {
-  return (
-    [...query.keys()].every(
-      (name) => authParameters.has(name) && query.getAll(name).length === 1,
-    ) &&
+function authorizationQuery(
+  input: URLSearchParams,
+): URLSearchParams | undefined {
+  if (new Set(input.keys()).size !== input.size) {
+    return undefined;
+  }
+  // RFC 6749 §3.1 omits empty and unrecognized parameters. Keep them out
+  // of the provider so extensions cannot change this authorization profile.
+  const query = new URLSearchParams(
+    [...input].filter(([name, value]) => authParameters.has(name) && value),
+  );
+  if (
     query.get("response_type") === "code" &&
     (!query.has("response_mode") || query.get("response_mode") === "query") &&
     query.get("code_challenge_method") === "S256" &&
@@ -53,20 +60,28 @@ function validAuthorization(query: URLSearchParams) {
     ["client_id", "redirect_uri", "scope", "resource"].every((name) =>
       Boolean(query.get(name)),
     )
-  );
+  ) {
+    return query;
+  }
+  return undefined;
 }
 
-function validProtocolTarget(target: URL, issuer: string) {
-  if (target.origin !== issuer) {
-    return false;
+function protocolTarget(target: URL, issuer: string): URL | undefined {
+  if (
+    target.origin !== issuer ||
+    (target.pathname.startsWith("/auth/") &&
+      (!identifier.test(target.pathname.slice(6)) || target.search))
+  ) {
+    return undefined;
   }
   if (target.pathname === "/auth") {
-    return validAuthorization(target.searchParams);
+    const query = authorizationQuery(target.searchParams);
+    if (!query) {
+      return undefined;
+    }
+    target.search = query.toString();
   }
-  return (
-    !target.pathname.startsWith("/auth/") ||
-    (identifier.test(target.pathname.slice(6)) && !target.search)
-  );
+  return target;
 }
 
 function boundTokenBody(raw: IncomingMessage) {
@@ -248,12 +263,18 @@ export function buildOAuthRoutes(
       if (!protocolRoutes.has(request.routeOptions.url ?? "")) {
         return;
       }
-      const path = new URL(request.url, oauth.issuer);
-      if (!validProtocolTarget(path, oauth.issuer)) {
+      const path = protocolTarget(
+        new URL(request.url, oauth.issuer),
+        oauth.issuer,
+      );
+      if (!path) {
         await auditDenial(events, request, "invalid_request");
         return reply.status(400).send({ error: "invalid_request" });
       }
       const raw = request.raw;
+      if (path.pathname === "/auth") {
+        raw.url = path.pathname + path.search;
+      }
       // Provider-generated resume URLs use Koa's request host.
       raw.headers.host = issuer.host;
       delete raw.headers["x-forwarded-host"];

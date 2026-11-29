@@ -167,6 +167,12 @@ await test(
         .status,
       405,
     );
+    const emptyProbe = await fetch(resource.uri, {
+      method: "POST",
+      headers: { "content-type": "application/octet-stream" },
+    });
+    assert.equal(emptyProbe.status, 415);
+    await emptyProbe.body?.cancel();
 
     const anonymous = await connection();
     const descriptors = await anonymous.listTools();

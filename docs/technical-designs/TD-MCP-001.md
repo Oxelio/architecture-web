@@ -253,6 +253,27 @@ configuration supports this exact public-client flow, callback, tool metadata
 and scope-upgrade UX remains to be verified.
 [OpenAI authentication guide](https://developers.openai.com/plugins/build/auth)
 
+### Hosted preflight findings
+
+The first bounded ChatGPT pilot reached protected-resource and issuer
+discovery. The browser authorization request supplied the registered public
+client, exact callback, protected resource, S256 challenge and all three
+advertised permissions. The existing IAM HTTP adapter rejected its additional
+`ui_locales` parameter before consent. A controlled replay isolated that field.
+The proposed correction ignores unrecognized and empty authorization query
+parameters before handing the existing profile to the provider. Duplicate
+parameters and invalid supported values remain errors.
+[RFC 6749 §3.1](https://www.rfc-editor.org/rfc/rfc6749.html#section-3.1)
+
+Traffic Inspector recorded three empty `POST /mcp` requests from the hosted
+client as `application/octet-stream`. Local tests reproduce the expected
+HTTP 415 response. A valid JSON initialization works, and the hosted client
+continued to discovery and authorization after the probes. Verify that the
+host sends valid JSON MCP requests after linking on the corrected candidate.
+The host also probed OpenID discovery and received HTTP 403 at the ingress.
+It proceeded using the published OAuth metadata. The pilot offers the OAuth
+authorization server metadata endpoint for this profile.
+
 ### Required human validation
 
 1. Follow the [isolated pilot guide](../../scripts/spikes/mcp/pilot.md). Require

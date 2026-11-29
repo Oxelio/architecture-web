@@ -529,15 +529,36 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       expect(
         (await user.request("/.well-known/oauth-authorization-server")).status,
       ).toBe(200);
-      expect(
-        (
-          await user.request(
-            authorization(client.state.publicId) +
-              "&resource=https://other.example.test",
-          )
-        ).status,
-      ).toBe(400);
-      const initial = await user.request(authorization(client.state.publicId));
+      const requested = authorization(client.state.publicId);
+      for (const duplicate of [
+        "&resource=https://other.example.test",
+        "&ui_locales=fr&ui_locales=en",
+      ]) {
+        const rejected = await user.request(requested + duplicate);
+        expect(rejected.status).toBe(400);
+        expect(await rejected.json()).toEqual({ error: "invalid_request" });
+        expect(location(rejected)).toBe("");
+      }
+      for (const [name, value] of [
+        ["scope", ""],
+        ["resource", ""],
+        ["response_type", "token"],
+        ["response_mode", "fragment"],
+        ["code_challenge_method", "plain"],
+        ["code_challenge", "invalid"],
+      ] as const) {
+        const invalid = new URL(requested, issuer);
+        invalid.searchParams.set(name, value);
+        const rejected = await user.request(invalid.pathname + invalid.search);
+        expect(rejected.status).toBe(400);
+        expect(await rejected.json()).toEqual({ error: "invalid_request" });
+        expect(location(rejected)).toBe("");
+      }
+      const initial = await user.request(
+        requested +
+          "&ui_locales=fr-CA+fr&future_hint=example&response_mode=&request=ignored&prompt=none",
+      );
+      expect(initial.status).toBe(303);
       const loginPath = location(initial);
       expect(await continuation(await user.request(loginPath))).toMatch(
         /^\/signin\?continue=/u,
@@ -618,9 +639,6 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       const other = (await fixture()).client;
       const user = browser(sid.value);
       const requested = authorization(client.state.publicId);
-      expect(
-        (await user.request(requested + "&required_permissions=write")).status,
-      ).toBe(400);
       const unsupported = new URL(requested, issuer);
       unsupported.searchParams.set("scope", "read write unknown");
       const invalidScope = await user.request(
@@ -631,7 +649,11 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       expect(scopeError.origin + scopeError.pathname).toBe(redirect);
       expect(scopeError.searchParams.get("error")).toBe("invalid_scope");
       expect(scopeError.searchParams.has("code")).toBe(false);
-      const first = await prompt(client.state.publicId, user);
+      const first = await prompt(
+        client.state.publicId,
+        user,
+        requested + "&required_permissions=write",
+      );
       const second = await prompt(other.state.publicId, user);
       for (const [page, application] of [
         [first, client],
