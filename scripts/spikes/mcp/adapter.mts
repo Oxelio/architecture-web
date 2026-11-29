@@ -10,7 +10,11 @@ import { z } from "zod";
 
 import type { ApplicationModule } from "../../../apps/api/src/composition-root/application.module.js";
 
-import { permissions, type startFixture } from "./fixture.mjs";
+import {
+  initialClientPermission,
+  permissions,
+  type startFixture,
+} from "./fixture.mjs";
 
 type Fixture = Awaited<ReturnType<typeof startFixture>>;
 type Permission = (typeof permissions)[keyof typeof permissions];
@@ -20,6 +24,10 @@ type Denial =
   | "permission_unavailable"
   | "temporarily_unavailable";
 type Admission = { accountId: string } | Denial;
+type AdmissionChallenge = (
+  permission: Permission,
+  reason: Denial,
+) => string | undefined;
 
 export const toolPermissions = new Map<string, Permission>([
   ["get_my_account", permissions.account],
@@ -116,28 +124,25 @@ const descriptions = {
 function challenge(
   metadata: string,
   permission: Permission,
-  reason: "invalid_token" | "insufficient_scope",
+  reason: Denial,
+  credentialPresented: boolean,
 ) {
-  return (
-    'Bearer resource_metadata="' +
-    metadata +
-    '", scope="' +
-    permission +
-    '", error="' +
-    reason +
-    '", error_description="' +
-    descriptions[reason] +
-    '"'
-  );
+  if (reason !== "invalid_token" && reason !== "insufficient_scope")
+    return undefined;
+  const scope =
+    reason === "invalid_token" ? initialClientPermission : permission;
+  const hint = `Bearer resource_metadata="${metadata}", scope="${scope}"`;
+  if (reason === "invalid_token" && !credentialPresented) return hint;
+  return `${hint}, error="${reason}", error_description="${descriptions[reason]}"`;
 }
 
-function denied(metadata: string, permission: Permission, reason: Denial) {
+function denied(reason: Denial, hint?: string) {
   return {
     isError: true,
     content: [{ type: "text" as const, text: descriptions[reason] }],
-    ...((reason === "invalid_token" || reason === "insufficient_scope") && {
+    ...(hint && {
       _meta: {
-        "mcp/www_authenticate": [challenge(metadata, permission, reason)],
+        "mcp/www_authenticate": [hint],
       },
     }),
   };
@@ -156,10 +161,10 @@ function declaredScope(permission: Permission) {
 
 function buildMcpServer(
   module: ApplicationModule,
-  metadata: string,
   html: string,
   authorize: (permission: Permission) => Promise<Admission>,
   canChangePreferences: () => Promise<boolean>,
+  authorizationChallenge: AdmissionChallenge,
 ) {
   const mcp = new McpServer({
     name: "architecture-web-mcp-feasibility",
@@ -176,10 +181,10 @@ function buildMcpServer(
       try {
         const result = await authorize(permission);
         if (typeof result === "string")
-          return denied(metadata, permission, result);
+          return denied(result, authorizationChallenge(permission, result));
         return success(await execute(result.accountId, input));
       } catch {
-        return denied(metadata, permission, "temporarily_unavailable");
+        return denied("temporarily_unavailable");
       }
     };
   }
@@ -285,6 +290,7 @@ const namedCall = z.object({
   method: z.literal("tools/call"),
   params: z.object({ name: z.string() }),
 });
+const initializeCall = z.object({ method: z.literal("initialize") });
 const httpStatus = {
   invalid_token: 401,
   insufficient_scope: 403,
@@ -299,29 +305,32 @@ function createEndpointHandler(
   httpErrors: boolean,
 ) {
   return async (request: FastifyRequest, reply: FastifyReply) => {
+    const authorization = request.headers.authorization;
     const bearer = /^[Bb][Ee][Aa][Rr][Ee][Rr] ([A-Za-z\d._~-]{1,2048})$/u.exec(
-      request.headers.authorization ?? "",
+      authorization ?? "",
     )?.[1];
     const call = namedCall.safeParse(request.body);
     const requested = call.success
       ? toolPermissions.get(call.data.params.name)
       : undefined;
+    const protectedPermission =
+      requested ??
+      (initializeCall.safeParse(request.body).success
+        ? initialClientPermission
+        : undefined);
+    const authorizationChallenge: AdmissionChallenge = (permission, reason) =>
+      challenge(metadata, permission, reason, authorization !== undefined);
     const admission =
-      httpErrors && requested
-        ? await classify(fixture, bearer, requested)
+      httpErrors && protectedPermission
+        ? await classify(fixture, bearer, protectedPermission)
         : undefined;
-    if (requested && typeof admission === "string") {
-      if (admission === "invalid_token" || admission === "insufficient_scope") {
-        reply.header(
-          "WWW-Authenticate",
-          challenge(metadata, requested, admission),
-        );
-      }
+    if (protectedPermission && typeof admission === "string") {
+      const hint = authorizationChallenge(protectedPermission, admission);
+      if (hint) reply.header("WWW-Authenticate", hint);
       return reply.code(httpStatus[admission]).send({ error: admission });
     }
     const mcp = buildMcpServer(
       fixture.module,
-      metadata,
       html,
       (permission) =>
         requested === permission && admission !== undefined
@@ -330,6 +339,7 @@ function createEndpointHandler(
       async () =>
         typeof (await classify(fixture, bearer, permissions.write, false)) !==
         "string",
+      authorizationChallenge,
     );
     const transport = new NodeStreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
@@ -350,10 +360,10 @@ export async function mountProbe(
   html: string,
   {
     challengeProfile = "tool-result",
-    httpDiagnostic = false,
+    toolResultDiagnostic = false,
   }: {
     challengeProfile?: "http" | "tool-result";
-    httpDiagnostic?: boolean;
+    toolResultDiagnostic?: boolean;
   } = {},
 ) {
   const { api, issuer, resource } = fixture;
@@ -377,7 +387,7 @@ export async function mountProbe(
     app.get(metadataPath, { config: { cors: false } }, () => ({
       resource: resource.uri,
       authorization_servers: [issuer],
-      scopes_supported: Object.values(permissions),
+      scopes_supported: [initialClientPermission],
       bearer_methods_supported: ["header"],
     }));
     app.route({
@@ -398,12 +408,12 @@ export async function mountProbe(
         challengeProfile === "http",
       ),
     );
-    // The local test exercises the HTTP envelope on a fixed diagnostic route.
-    if (httpDiagnostic) {
+    // The local test compares the tool-result envelope on a fixed diagnostic route.
+    if (toolResultDiagnostic) {
       app.post(
-        "/spike-http",
+        "/spike-tool-result",
         routeOptions,
-        createEndpointHandler(fixture, metadata, html, true),
+        createEndpointHandler(fixture, metadata, html, false),
       );
     }
     registered();

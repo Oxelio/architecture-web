@@ -3,7 +3,7 @@
 This pilot runs the real first-party Web, Fastify, IAM OAuth provider,
 PostgreSQL and Redis against disposable synthetic data. Its `/mcp` resource
 uses one authorization challenge profile selected at startup. The local test
-suite also compares the HTTP profile on a diagnostic route that the launcher
+suite also compares the tool-result profile on a diagnostic route that the launcher
 never serves. The pilot binds `127.0.0.1`. External ingress requires separate
 authorization.
 
@@ -38,7 +38,7 @@ verified, fresh Compose instance for each launch.
 $pilotRoot = (Resolve-Path .env.mcp-pilot).Path
 $pilotClients = @(
   @{ publicId = (Read-Host 'Predefined ChatGPT public client ID'); callback = (Read-Host 'Exact ChatGPT callback URL') },
-  @{ publicId = (Read-Host 'Second public client ID'); callback = (Read-Host 'Exact second client HTTPS callback URL') }
+  @{ publicId = 'inspector-web-local-review'; callback = 'https://127.0.0.1:6274/oauth/callback' }
 )
 $pilotAccounts = @('mcp-pilot-alice', 'mcp-pilot-bob') | ForEach-Object {
   @{ username = $_; password = ([Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(24)) + '-Aa8!') }
@@ -69,6 +69,54 @@ and use a new private host connection to change profiles. Keep the issuer,
 canonical MCP endpoint, client policy and descriptors the same for the
 comparison. The launcher never selects this setting from request data.
 
+## Qualify the second client on loopback
+
+The pinned Inspector Web supports TLS and uses its own origin followed by
+`/oauth/callback`. Register a separate public client with the exact
+`https://127.0.0.1:6274/oauth/callback` and use a fresh synthetic browser session.
+Keep the terminal's certificate trust verification enabled. Add the local test
+CA to Node for a loopback issuer with a mkcert certificate.
+
+In a separate PowerShell terminal from the workspace root, while the local
+HTTP-profile pilot is running with that client registered:
+
+```powershell
+$inspectorRoot = (Resolve-Path .env.mcp-pilot).Path
+$inspectorConfig = Join-Path $inspectorRoot 'inspector-client.json'
+@{
+  mcpServers = @{
+    Synthetic = @{
+      type = 'http'
+      url = 'https://127.0.0.1:5445/mcp'
+      suppressNotificationStream = $true
+      oauth = @{ clientId = 'inspector-web-local-review'; requestRefreshToken = $false }
+    }
+  }
+} | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $inspectorConfig
+$env:HOST = '127.0.0.1'
+$env:CLIENT_PORT = '6274'
+$env:INSPECTOR_TLS_CERT_PATH = Join-Path $inspectorRoot 'cert.pem'
+$env:INSPECTOR_TLS_KEY_PATH = Join-Path $inspectorRoot 'key.pem'
+$env:NODE_EXTRA_CA_CERTS = Join-Path (mkcert -CAROOT) 'rootCA.pem'
+$env:MCP_AUTO_OPEN_ENABLED = 'false'
+$env:MCP_STORAGE_DIR = Join-Path $inspectorRoot 'inspector'
+$env:MCP_INSPECTOR_SECRET_STORE = 'memory'
+$env:MCP_INSPECTOR_PERSIST_TOKENS = 'none'
+$env:MCP_INSPECTOR_API_TOKEN = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+node scripts/spikes/mcp/node_modules/@modelcontextprotocol/inspector/clients/web/build/index.js --config $inspectorConfig
+```
+
+Open `https://127.0.0.1:6274` and switch on the Synthetic connection. Complete
+the first-party consent as the second synthetic account. Check minimal requested
+scope, HTTPS callback and token exchange. Send `tools/call` for
+`get_notification_preferences` with `{}` in the connected session and inspect
+the returned preferences. The qualification used the authenticated Inspector Web
+session API to send the call and observe the response from its event stream.
+Close the browser session and stop Inspector Web, then clean up the pilot.
+The command uses the Inspector's built-in local authentication. Keep its output
+and session details off external logs. No tunnel is needed for this test.
+[Inspector Web TLS](https://github.com/modelcontextprotocol/inspector/blob/main/clients/web/README.md#serving-the-web-ui-over-https)
+
 ## Prepare hosted client access
 
 Obtain explicit authorization for the identified pilot, endpoint and test
@@ -86,16 +134,19 @@ cannot be established under the authorization.
 
 In the private ChatGPT configuration, choose the pilot's `/mcp` endpoint and
 predefined public OAuth client with token authentication `none`, PKCE S256
-and the exact HTTPS callback shown by the host. Configure the initial
-preference-read scope `notifications.preferences.read`. For permission
-extension the host must combine the initial required scope with the advertised
-operation scope. Use a second compatible client in its own session with its
-own registered public ID and verified callback. MCP Inspector's authenticated
-text call is existing local evidence. The pinned Inspector CLI rejects HTTPS
-callbacks before connecting. VS Code documents a pre-registered client ID and
-an HTTPS redirect option. Verify the actual callback emitted by the chosen
-build, public-client flow and PKCE S256, and the browser's return to the client.
-Record incompatible configuration, metadata handling or prompts as evidence.
+and the exact HTTPS callback shown by the host. Leave any scope override blank
+or unset for the automatic bootstrap run. The expected requested scope is
+`notifications.preferences.read`, supplied by the initial HTTP 401 or the
+protected-resource metadata. If the host requires an explicit scope, mark
+automatic selection blocked and record the manually configured run separately.
+For extension the host preserves its previously requested or granted scopes and
+adds the operation scope. Use a second compatible client in its own session with its
+own registered public ID and verified callback. Use the loopback Inspector Web
+qualification above. The pinned Inspector CLI rejects HTTPS callbacks. VS Code
+supports a pre-registered client ID and its URL-handler flow uses
+`https://vscode.dev/redirect`. The desktop loopback flow can select an HTTP
+callback. Treat the VS Code HTTPS path as an alternative until tested on an
+actual build with the registered callback, S256 and exact resource in both legs.
 [OpenAI OAuth client and callback configuration](https://developers.openai.com/plugins/build/auth)
 · [VS Code OAuth configuration](https://code.visualstudio.com/api/extension-guides/ai/mcp)
 
@@ -110,9 +161,11 @@ or where a comparison is needed to attribute the host behavior. Record JSON
 and no-challenge errors, duplicate prompts and retries. The host cannot select
 the profile.
 
-1. Connect with `notifications.preferences.read` as the only initial scope.
-   Confirm the authorization request, consent, issued scope and a visible
-   preference value. Check that the two optional operations remain denied.
+1. Connect without a scope override. Confirm the challenge and metadata both
+   advertise only `notifications.preferences.read`. Verify the scope actually
+   selected by the client, consent, issued scope and a visible preference value.
+   Check that the two optional operations remain denied. The prior all-scopes
+   profile is historical comparison evidence and is unavailable in this launcher.
 2. Request one optional operation explicitly. Compare HTTP status/header with
    JSON-RPC tool error metadata. Verify that only required read and that
    optional permission reach consent. Refuse once and verify read still works.
@@ -126,10 +179,10 @@ the profile.
    view action after granting write. Withdraw write with the rendered view
    open, exercise the stale button, and verify refusal and unchanged state.
    Reopen as read-only. Prior local tests supply refresh and revocation evidence.
-5. In a second compatible client, use a separate registration and complete
-   discovery, browser OAuth and a protected text read with a new connection.
-   Record browser return and exchange. A pre-authorized credential is useful
-   for a separate smoke test.
+5. Keep the second client's evidence separate. Its full OAuth connection and
+   protected read can run on loopback, with a separate registration and browser
+   session. Include any additional external source only under explicit ingress
+   authorization.
 
 Use PASS for an observed expected result, FAIL for an observed mismatch,
 BLOCKED for a prerequisite preventing execution, and NOT RUN for scenarios

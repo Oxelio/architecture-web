@@ -146,20 +146,27 @@ receives only the tool's approved projection.
 - Keep static negotiation, descriptors and HTML free of account data. A text
   client invokes the same tools without rendering the UI. The host obtains the
   Apps resource using its tool metadata and connects the sandboxed frame.
-- Bootstrap a fresh connection with preference read only. Advertise the
-  individual operation permission in each tool descriptor and targeted upgrade
-  challenge. For extension, the pre-registered client combines the operation
-  permission with its required base and leaves unrelated optional permissions
-  unrequested. The issuer enforces the exact client policy. Resource metadata
-  advertises all supported scopes for discovery. If a usable connection's
-  client policy excludes the operation, deny without an upgrade prompt.
+- Bootstrap the initial policy with preference read only. The unauthenticated
+  HTTP handshake offers only that scope. A client without a scoped challenge
+  can fall back to the protected resource metadata, whose `scopes_supported`
+  contains only the same minimal scope. Keep all three permissions in the IAM
+  resource catalog. The public metadata represents the minimum for the
+  supported configuration. It does not describe a particular caller's policy
+  or grants. Verify separate baseline handling before enabling a different
+  required client policy on the same resource.
+- Advertise the individual operation permission in each tool descriptor and
+  recoverable step-up challenge. A client preserves its previously requested
+  or granted scopes and adds the challenged permission. The issuer still
+  enforces its exact required and allowed permissions. Simple recovery must
+  leave unrelated optional permissions unrequested. When a usable connection's
+  policy excludes the operation, deny without an upgrade prompt.
 - The initial pilot clients require the preference read permission and permit
   account read and preference write independently. A local write-only probe
   exercises a different registered policy. A consent extension can issue
   fresh credentials. Old credentials stay limited to their own scope and
   generations, including after optional withdrawal.
 
-[MCP authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) ·
+[MCP Scope Selection Strategy](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization#scope-selection-strategy) ·
 [Streamable HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http) ·
 [MCP Apps](https://apps.extensions.modelcontextprotocol.io/api/documents/overview.html)
 
@@ -239,16 +246,18 @@ rotation and rollback, logging, retained data, failover and restore.
 
 | Condition                                           | Proposed HTTP profile                                                                                                        | Hosted pilot tool-result profile                                                    |
 | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| Missing or unusable credential                      | 401 with resource metadata and the operation scope                                                                           | Sanitized error plus the equivalent `mcp/www_authenticate` challenge                |
+| Missing or unusable credential                      | 401 with resource metadata and minimal bootstrap scope                                                                       | Sanitized error plus the equivalent `mcp/www_authenticate` challenge                |
 | Usable credential with insufficient effective scope | 403 with `insufficient_scope` and the operation scope when the client's policy permits it                                    | Sanitized error and the equivalent incremental challenge for an available extension |
 | Permission outside the current client policy        | 403 with no upgrade hint                                                                                                     | Sanitized denial without a reauthorization prompt                                   |
 | Invalid tool input                                  | Bounded parsing or SDK validation refusal                                                                                    | Sanitized input error                                                               |
 | Authorization or application dependency failure     | 503 at the HTTP boundary when the response is uncommitted. If dispatch has begun, return a sanitized temporary tool failure. | Temporary tool failure without a reauthorization prompt                             |
 
-Use the standard HTTP challenge as the production reference. At initial linking,
-use a minimal bootstrap hint. At extension, advertise only the required
-operation scope for a recoverable case. Missing credentials need a connection
-challenge; invalid credentials can use `invalid_token`. Use one challenge in
+Use the standard HTTP challenge as the production reference. The synthetic
+HTTP profile challenges the initialization request and a protected tool when
+credentials are missing or unusable. Initial linking advertises the minimal
+bootstrap scope even for an optional tool. A missing credential challenge
+omits the OAuth error code. An unusable presented credential returns
+`invalid_token`. Recoverable extension advertises the operation scope. Use one challenge in
 a response and suppress recovery for permanent policy refusal, invalid input
 and technical failure. A dependency failure after dispatch becomes a temporary
 tool failure only where the HTTP response can no longer express it.
@@ -273,19 +282,20 @@ Hosted observations come from the [recorded closeout](https://github.com/Oxelio/
 at `7a70a1ecbd1039c56061b6d27643685b6723e963`. Maintainer acceptance of that
 campaign records its disposition. The evidence below identifies its coverage.
 
-| Check and SF trace                                                               | Result  | Evidence and limit                                                                                                                                                                                                                                                                                                   |
-| -------------------------------------------------------------------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Shared OAuth query handling                                                      | PASS    | [Provider integration suite](../../apps/api/src/adapters/iam/oauth-provider.integration.spec.ts) reaches the existing browser/session binding path with repeated unsupported keys and rejects duplicate recognized keys, including empty and percent-encoded cases.                                                  |
-| Local HTTP and tool-result envelopes (AC-09, AC-10)                              | PASS    | Exact discovery and scoped 401/403 challenges, denial without recovery, dependency timeout without a challenge, and octet-stream 415.                                                                                                                                                                                |
-| Local minimal bootstrap and targeted extension (AC-01, AC-08, AC-09)             | PASS    | Browser bootstrap requests only preference read; consent shows no unrelated optional checkboxes. Separate partial grant and extension exercise read-only access and one optional permission at a time. Wire descriptors advertise only their own scopes.                                                             |
-| Local data, desired-state operation and views (AC-02–04, AC-06–12)               | PASS    | Account isolation, masked/date-only projection, preference defaults, repeat/readback, refresh and revocation. Controlled Chromium Apps rendering checks read-only state, explicit click and text readback, including safe refusal of a stale write after withdrawal.                                                 |
-| ChatGPT linking in the previous pilot (part of AC-01)                            | PASS    | Real consent and code exchange succeeded after the shared unknown-parameter fix; earlier preflight rejected `ui_locales`. The host requested all advertised permissions in the recorded run. Token rotation and successful MCP HTTP traffic were observed. The aggregate cannot identify a protected tool's outcome. |
-| ChatGPT minimal bootstrap in the previous pilot (AC-08)                          | FAIL    | Initial authorization requested all three advertised scopes. The new read-only startup is verified locally and awaits a fresh hosted connection test.                                                                                                                                                                |
-| Pinned Inspector CLI as second OAuth client (AC-13)                              | FAIL    | Pre-authorized text calls passed locally. Its executable rejects a configured HTTPS callback, while current IAM client policy requires HTTPS. The CLI cannot supply a compatible full OAuth journey under this profile.                                                                                              |
-| Hosted HTTP versus tool-result recovery and targeted scopes (AC-08–10)           | BLOCKED | Compare discovery/linking and mid-tool extension using fresh connections and an explicitly authorized synthetic ingress window.                                                                                                                                                                                      |
-| Hosted protected read, intent and Apps/stale experience (AC-01, AC-06, AC-10–13) | BLOCKED | Require a visible protected tool result and controlled readback of state. Exercise request versus recommendation, refusal/cancel, and read-only versus writable views.                                                                                                                                               |
-| Second compatible client with full OAuth (AC-13)                                 | BLOCKED | Qualify a client build with the exact pre-registered HTTPS callback and no secret, then exercise connect and protected invocation. Consider VS Code's documented pre-registration and HTTPS callback path.                                                                                                           |
-| Definitive policy, runtime and activation validation (including AC-05)           | NOT RUN | Verify mandatory notification and Audit policy under real composition, full error/privacy matrix, localization and accessibility, and the separate deployment and activation gates.                                                                                                                                  |
+| Check and SF trace                                                               | Result  | Evidence and limit                                                                                                                                                                                                                                                                                                    |
+| -------------------------------------------------------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Shared OAuth query handling                                                      | PASS    | [Provider integration suite](../../apps/api/src/adapters/iam/oauth-provider.integration.spec.ts) reaches the existing browser/session binding path with repeated unsupported keys and rejects duplicate recognized keys, including empty and percent-encoded cases.                                                   |
+| Local HTTP and tool-result envelopes (AC-09, AC-10)                              | PASS    | Exact discovery and scoped 401/403 challenges, denial without recovery, dependency timeout without a challenge, and octet-stream 415.                                                                                                                                                                                 |
+| Local minimal bootstrap and targeted extension (AC-01, AC-08, AC-09)             | PASS    | The pinned SDK selects preference read from real discovery without a scope override. It also connects via the HTTP 401, completes real browser consent and reads preferences. A 403 step-up adds only the requested account permission to read. Separate grant tests cover write, denial and partial consent.         |
+| Local data, desired-state operation and views (AC-02–04, AC-06–12)               | PASS    | Account isolation, masked/date-only projection, preference defaults, repeat/readback, refresh and revocation. Controlled Chromium Apps rendering checks read-only state, explicit click and text readback, including safe refusal of a stale write after withdrawal.                                                  |
+| ChatGPT linking in the previous pilot (part of AC-01)                            | PASS    | Real consent and code exchange succeeded after the shared unknown-parameter fix; earlier preflight rejected `ui_locales`. The host requested all advertised permissions in the recorded run. Token rotation and successful MCP HTTP traffic were observed. The aggregate cannot identify a protected tool's outcome.  |
+| ChatGPT minimal bootstrap in the previous pilot (AC-08)                          | FAIL    | The previous all-scopes discovery profile produced an authorization request with all three scopes. It is historical comparison evidence only. The corrected pilot publishes only preference read as the initial scope.                                                                                                |
+| Pinned Inspector CLI as second OAuth client (AC-13)                              | FAIL    | Pre-authorized text calls passed locally. Its executable rejects a configured HTTPS callback, while current IAM client policy requires HTTPS. The CLI cannot supply a compatible full OAuth journey under this profile.                                                                                               |
+| Hosted HTTP versus tool-result recovery and targeted scopes (AC-08–10)           | BLOCKED | Compare discovery/linking and mid-tool extension using fresh connections and an explicitly authorized synthetic ingress window.                                                                                                                                                                                       |
+| Hosted protected read, intent and Apps/stale experience (AC-01, AC-06, AC-10–13) | BLOCKED | Require a visible protected tool result and controlled readback of state. Exercise request versus recommendation, refusal/cancel, and read-only versus writable views.                                                                                                                                                |
+| Second client OAuth qualification on loopback (part of AC-13)                    | PASS    | Inspector Web 2.17.0 selected preference read automatically, completed real browser login and consent through its exact pre-registered HTTPS callback and exchanged the code. Its authenticated session returned the protected read-only preferences. Scope and callback were verified from the actual OAuth request. |
+| VS Code as an alternative second client                                          | NOT RUN | [VS Code's URL-handler flow](https://github.com/microsoft/vscode/blob/main/src/vs/workbench/api/common/extHostAuthentication.ts) sends `https://vscode.dev/redirect` and S256. Its desktop loopback callback can be HTTP. Source compatibility of the HTTPS flow does not establish an executed compatible build.     |
+| Definitive policy, runtime and activation validation (including AC-05)           | NOT RUN | Verify mandatory notification and Audit policy under real composition, full error/privacy matrix, localization and accessibility, and the separate deployment and activation gates.                                                                                                                                   |
 
 Empty binary probes got HTTP 415 locally and at ingress. The prior hosted
 client continued using OAuth metadata and JSON. Keep content-type validation.
@@ -299,8 +309,10 @@ Begin with an HTTP-only pilot run and a new private ChatGPT connection. Test
 minimal linking, one confirmed protected read, and one targeted extension.
 Compare the same journey under the tool-result envelope when the HTTP path
 fails to link or extend, or when the two behaviors cannot yet be attributed.
-Record the actual challenge boundary and permissions, avoiding reused
-connections. Verify Apps parity and stale authorization plus the negative
+Record the actual challenge boundary, automatic versus explicitly configured
+scope selection, and requested and granted permissions. Use fresh connections
+and no host-supplied scope override for the automatic bootstrap run. If the UI
+requires an explicit scope, label that run separately. Verify Apps parity and stale authorization plus the negative
 intent cases before supporting hosted write. Keep a second client's
 credentials and sessions separate. Record an observed failure if the host
 forces unrelated scopes, cannot use the approved OAuth profile or cannot
@@ -343,9 +355,10 @@ after an accepted design becomes effective.
   per-operation recovery and the required production challenge boundary remain
   unresolved. Keep the standard reference profile and require direct evidence
   for a host-specific tool-result mapping or descriptor variation.
-- Host intent, refusals, cancellation, Apps parity, stale UI and the full second
-  OAuth client journey require executable host evidence. A working browser
-  fixture or static tool annotation cannot establish those results.
+- Host intent, refusals, cancellation, Apps parity and stale UI in ChatGPT
+  require executable host evidence. The second client's loopback OAuth
+  qualification covers a protected read. It does not establish the complete
+  private experience across both clients or close AC-13.
 - Review the enriched IAM contract, especially empty effective scope, Audit
   attribution and technical failure, together with existing callers and the
   shared OAuth correction. SDK-version behavior and shared-runtime contention

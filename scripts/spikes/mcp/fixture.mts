@@ -26,6 +26,7 @@ export const permissions = {
   read: "notifications.preferences.read",
   write: "notifications.preferences.write",
 } as const;
+export const initialClientPermission = permissions.read;
 export const clientId = "mcp-feasibility-" + randomBytes(6).toString("hex");
 export const writeOnlyClientId = clientId + "-write-test";
 export const redirectUri = "https://client.example.test/callback";
@@ -187,7 +188,7 @@ export async function startFixture(after: CloseHook, pilot?: PilotFixture) {
           policies: JSON.stringify(
             [resource, other].map(({ id }) => ({
               resourceId: id,
-              required: [permissions.read],
+              required: [initialClientPermission],
               optional: [permissions.account, permissions.write],
             })),
           ),

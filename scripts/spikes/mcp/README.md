@@ -59,11 +59,17 @@ tests.
 The revised clean-fixture run on 2026-11-29 applied the repository migrations
 and passed all four Node test results, including Inspector, Brave Apps, and the
 first-party Web sign-in and consent smoke test. The SDK performed discovery,
-S256, code exchange and refresh. The write-only client started from a challenge
-that requested write alone. After optional withdrawal, the old token could
+S256, code exchange and refresh. The write-only diagnostic client authorizes
+under a separately seeded policy with an explicit write request. It does not
+define the shared pilot's initial-linking metadata. After optional withdrawal, the old token could
 still read and was denied write with the operation-specific upgrade hint.
 Both LCOV reports passed normalization and source checks. The inherited
 dependency review remains part of the activation obligations.
+
+The current regression uses the pinned client transport and OAuth provider
+interface with no client scope override. It verifies metadata-only fallback,
+HTTP initialization, real browser consent, code exchange, a protected read,
+and the authorization request generated from a targeted step-up challenge.
 
 The [pilot guide](pilot.md) provides the isolated HTTPS launcher and manual
 scenario matrix. A hosted private ChatGPT run needs authorized reachability

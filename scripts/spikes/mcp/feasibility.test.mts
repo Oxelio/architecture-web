@@ -8,12 +8,13 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import {
+  auth,
   Client,
   discoverOAuthServerInfo,
-  exchangeAuthorization,
   extractResourceMetadataUrl,
-  startAuthorization,
+  type OAuthClientProvider,
   StreamableHTTPClientTransport,
+  UnauthorizedError,
 } from "@modelcontextprotocol/client";
 import { createMcpFastifyApp } from "@modelcontextprotocol/fastify";
 import { build } from "esbuild";
@@ -52,6 +53,52 @@ function safeResult(result: {
   return result.structuredContent as Record<string, unknown>;
 }
 
+function testOAuthClient() {
+  let authorizationUrl: URL | undefined;
+  let currentState = "";
+  let verifier = "";
+  let tokens: Parameters<OAuthClientProvider["saveTokens"]>[0] | undefined;
+  let discoveryState:
+    | Parameters<NonNullable<OAuthClientProvider["saveDiscoveryState"]>>[0]
+    | undefined;
+  const provider: OAuthClientProvider = {
+    redirectUrl: redirectUri,
+    clientMetadata: {
+      redirect_uris: [redirectUri],
+      token_endpoint_auth_method: "none",
+    },
+    clientInformation: () => ({
+      client_id: clientId,
+      token_endpoint_auth_method: "none",
+    }),
+    state: () => (currentState = randomBytes(24).toString("base64url")),
+    redirectToAuthorization: (url) => {
+      authorizationUrl = url;
+    },
+    saveCodeVerifier: (value) => {
+      verifier = value;
+    },
+    codeVerifier: () => verifier,
+    saveDiscoveryState: (value) => {
+      discoveryState = value;
+    },
+    discoveryState: () => discoveryState,
+    saveTokens: (value) => {
+      tokens = value;
+    },
+    tokens: () => tokens,
+  };
+  return {
+    provider,
+    authorization() {
+      assert(authorizationUrl, "SDK started browser authorization");
+      return authorizationUrl;
+    },
+    matchesState: (value: string | null) =>
+      Boolean(currentState) && value === currentState,
+  };
+}
+
 await test(
   "existing Fastify, OAuth, PostgreSQL and Redis support the synthetic MCP journey",
   { timeout: 120_000 },
@@ -59,7 +106,10 @@ await test(
     const fixture = await startFixture((close) => t.after(close));
     const { api, server, issuer, resource, other, module, db } = fixture;
     const html = await buildView(browserPlugins);
-    await mountProbe(fixture, html, { httpDiagnostic: true });
+    await mountProbe(fixture, html, {
+      challengeProfile: "http",
+      toolResultDiagnostic: true,
+    });
     await api.ready();
     server.on("request", api.routing);
     const direct = createMcpFastifyApp();
@@ -82,8 +132,9 @@ await test(
     const resourceMetadata = await discovered.json();
     assert.equal(resourceMetadata.resource, resource.uri);
     assert.deepEqual(resourceMetadata.authorization_servers, [issuer]);
+    assert.deepEqual(resourceMetadata.scopes_supported, [permissions.read]);
     assert.deepEqual(
-      resourceMetadata.scopes_supported,
+      resource.permissions.map(({ code }) => code),
       Object.values(permissions),
     );
     const authorizationMetadata = await (
@@ -103,7 +154,7 @@ await test(
     ]);
 
     async function raw(name: string, token?: string, origin?: string) {
-      return fetch(issuer + "/spike-http", {
+      return fetch(resource.uri, {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -126,11 +177,14 @@ await test(
       });
       t.after(() => client.close());
       await client.connect(
-        new StreamableHTTPClientTransport(new URL(resource.uri), {
-          requestInit: token
-            ? { headers: { authorization: "Bearer " + token } }
-            : undefined,
-        }),
+        new StreamableHTTPClientTransport(
+          new URL(issuer + "/spike-tool-result"),
+          {
+            requestInit: token
+              ? { headers: { authorization: "Bearer " + token } }
+              : undefined,
+          },
+        ),
       );
       return client;
     }
@@ -140,6 +194,10 @@ await test(
     assert.match(
       challenge.headers.get("www-authenticate") ?? "",
       /scope="notifications\.preferences\.read"/u,
+    );
+    assert.doesNotMatch(
+      challenge.headers.get("www-authenticate") ?? "",
+      /error=/u,
     );
     assert.match(
       challenge.headers.get("www-authenticate") ?? "",
@@ -155,6 +213,19 @@ await test(
     });
     assert.equal(discovery.resourceMetadata?.resource, resource.uri);
     assert.equal(discovery.authorizationServerMetadata?.issuer, issuer);
+    const discoveryOnly = testOAuthClient();
+    assert.equal(
+      await auth(discoveryOnly.provider, { serverUrl: resource.uri }),
+      "REDIRECT",
+    );
+    assert.equal(
+      discoveryOnly.authorization().searchParams.get("scope"),
+      permissions.read,
+    );
+    assert.equal(
+      discoveryOnly.authorization().searchParams.get("resource"),
+      resource.uri,
+    );
     assert.equal(
       (await raw("get_notification_preferences", "invalid-fixture-token"))
         .status,
@@ -238,9 +309,18 @@ await test(
       )?._meta?.["securitySchemes"],
       [{ type: "oauth2", scopes: [permissions.write] }],
     );
-    assert(
-      (await anonymous.callTool({ name: "get_my_account", arguments: {} }))
-        .isError,
+    const anonymousAccount = await anonymous.callTool({
+      name: "get_my_account",
+      arguments: {},
+    });
+    assert(anonymousAccount.isError);
+    assert.match(
+      JSON.stringify(anonymousAccount._meta),
+      /scope=\\"notifications\.preferences\.read\\"/u,
+    );
+    assert.doesNotMatch(
+      JSON.stringify(anonymousAccount._meta),
+      /account\.read|error=/u,
     );
     const staticResource = await anonymous.readResource({ uri: viewUri });
     assert(
@@ -433,12 +513,12 @@ await test(
       .get("www-authenticate")
       ?.match(/scope="([^"]+)"/u)?.[1];
     assert.equal(writeChallenge.status, 401);
-    assert.equal(writeScope, permissions.write);
+    assert.equal(writeScope, permissions.read);
     const writeOnly = await authorize({
       ...request,
       sid: bob.sid,
       publicId: writeOnlyClientId,
-      requested: [writeScope],
+      requested: [permissions.write],
       selected: [permissions.write],
     });
     assert(writeOnly);
@@ -747,7 +827,7 @@ await test(
     );
 
     await t.test(
-      "pilot bootstraps only preference read through real browser login and consent",
+      "SDK bootstraps through browser consent and requests only the targeted step-up",
       { skip: !browserPath },
       async () => {
         const password = randomBytes(32).toString("base64url") + "-Aa8!";
@@ -756,7 +836,7 @@ await test(
           listenPort: Number(new URL(issuer).port),
           keyFile: "unused-by-this-smoke-test",
           certFile: fixture.certFile,
-          challengeProfile: "tool-result",
+          challengeProfile: "http",
           clients: [{ publicId: clientId, callback: redirectUri }],
           accounts: ["mcp-pilot-alice", "mcp-pilot-bob"].map((username) => ({
             username,
@@ -768,9 +848,9 @@ await test(
             .success,
         );
         assert.equal(
-          pilotConfig.parse({ ...config, challengeProfile: "http" })
+          pilotConfig.parse({ ...config, challengeProfile: "tool-result" })
             .challengeProfile,
-          "http",
+          "tool-result",
         );
         assert(
           !pilotConfig.safeParse({ ...config, challengeProfile: "auto" })
@@ -787,23 +867,29 @@ await test(
         });
         assert.equal(blocked.status, 404);
         assert.equal((await fetch(metadataUrl)).status, 200);
-        const metadata = discovery.authorizationServerMetadata;
-        assert(metadata);
-        const state = randomBytes(24).toString("base64url");
-        const clientInformation = {
-          client_id: clientId,
-          token_endpoint_auth_method: "none",
-        };
-        const { authorizationUrl, codeVerifier } = await startAuthorization(
-          issuer,
-          {
-            metadata,
-            clientInformation,
-            redirectUrl: redirectUri,
-            resource: resource.uri,
-            scope: permissions.read,
-            state,
-          },
+        const captured = testOAuthClient();
+        const transport = new StreamableHTTPClientTransport(
+          new URL(resource.uri),
+          { authProvider: captured.provider },
+        );
+        const probe = new Client({
+          name: "synthetic-browser-oauth",
+          version: "0.0.0",
+        });
+        t.after(() => probe.close());
+        await assert.rejects(probe.connect(transport), UnauthorizedError);
+        const authorizationUrl = captured.authorization();
+        assert.equal(
+          authorizationUrl.searchParams.get("scope"),
+          permissions.read,
+        );
+        assert.equal(
+          authorizationUrl.searchParams.get("resource"),
+          resource.uri,
+        );
+        assert.equal(
+          authorizationUrl.searchParams.get("code_challenge_method"),
+          "S256",
         );
         const browser = await chromium.launch({
           executablePath: browserPath,
@@ -840,34 +926,44 @@ await test(
           await page.getByText("Synthetic callback").waitFor();
           const callback = new URL(page.url());
           assert(
-            callback.searchParams.get("state") === state,
+            captured.matchesState(callback.searchParams.get("state")),
             "Callback state matches",
           );
           assert(
             callback.searchParams.get("iss") === issuer,
             "Callback issuer matches",
           );
-          const code = callback.searchParams.get("code");
-          assert(code, "The browser returned an authorization code");
-          const tokens = await exchangeAuthorization(issuer, {
-            metadata,
-            clientInformation,
-            redirectUri,
-            resource: resource.uri,
-            authorizationCode: code,
-            codeVerifier,
-            iss: issuer,
-          });
-          assert.equal(tokens.scope, permissions.read);
-          const client = await connection(tokens.access_token);
+          assert(
+            callback.searchParams.has("code"),
+            "The browser returned an authorization code",
+          );
+          await transport.finishAuth(callback.searchParams);
+          assert.equal(
+            (await captured.provider.tokens())?.scope,
+            permissions.read,
+          );
+          await probe.connect(
+            new StreamableHTTPClientTransport(new URL(resource.uri), {
+              authProvider: captured.provider,
+            }),
+          );
           assert.equal(
             safeResult(
-              await client.callTool({
+              await probe.callTool({
                 name: "get_notification_preferences",
                 arguments: {},
               }),
             ).canChange,
             false,
+          );
+          await assert.rejects(
+            probe.callTool({ name: "get_my_account", arguments: {} }),
+            UnauthorizedError,
+          );
+          const extension = captured.authorization();
+          assert.deepEqual(
+            new Set(extension.searchParams.get("scope")?.split(" ")),
+            new Set([permissions.read, permissions.account]),
           );
         } finally {
           await browser.close();
