@@ -2,6 +2,7 @@ import type { GetCurrentAccount } from "@architecture/iam/application";
 import type { NotificationsApplication } from "@architecture/notifications/application";
 import { describe, expect, it, vi } from "vitest";
 
+import { mcpAppMimeType, mcpAppUri } from "#adapters/mcp/mcp-app-resource";
 import type { McpAdmit } from "#adapters/mcp/mcp-authorization";
 import { loadMcpOptions, mcpMetadataPath, mcpPath } from "#config/mcp.config";
 
@@ -151,8 +152,9 @@ describe("MCP composition in the API runtime", () => {
         additionalProperties: false,
       };
       const readOnly = { readOnlyHint: true };
-      const oauth = (scope: string) => ({
+      const oauth = (scope: string, hasView = false) => ({
         securitySchemes: [{ type: "oauth2", scopes: [scope] }],
+        ...(hasView && { ui: { resourceUri: mcpAppUri } }),
       });
       expect(wireResult(response)).toMatchObject({
         result: {
@@ -161,13 +163,13 @@ describe("MCP composition in the API runtime", () => {
               name: "get_my_account",
               inputSchema: empty,
               annotations: readOnly,
-              _meta: oauth("account.read"),
+              _meta: oauth("account.read", true),
             },
             {
               name: "get_notification_preferences",
               inputSchema: empty,
               annotations: readOnly,
-              _meta: oauth("notifications.preferences.read"),
+              _meta: oauth("notifications.preferences.read", true),
             },
             {
               name: "set_notification_preference",
@@ -186,6 +188,50 @@ describe("MCP composition in the API runtime", () => {
           ],
         },
       });
+      expect(admitResource).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("serves only the static App resource with a restrictive CSP, without an IAM decision", async () => {
+    const { app, post, admitResource } = await toolsFixture();
+    const resource = {
+      uri: mcpAppUri,
+      mimeType: mcpAppMimeType,
+      _meta: {
+        ui: {
+          csp: {
+            connectDomains: [],
+            resourceDomains: [],
+            frameDomains: [],
+            baseUriDomains: [],
+          },
+        },
+      },
+    };
+    try {
+      expect(wireResult(await post("resources/list"))).toMatchObject({
+        result: { resources: [{ name: "account_preferences", ...resource }] },
+      });
+      const read = await post("resources/read", { uri: mcpAppUri });
+      expect(read.headers["cache-control"]).toBe("no-store");
+      expect(wireResult(read)).toMatchObject({
+        result: {
+          contents: [
+            {
+              ...resource,
+              text: expect.stringContaining("default-src 'none'"),
+            },
+          ],
+        },
+      });
+      expect(read.body).not.toContain("synthetic-access-token");
+      expect(read.body).not.toContain("private-internal-account-id");
+      const unknown = await post("resources/read", {
+        uri: "ui://architecture-web/unknown.html",
+      });
+      expect(wireResult(unknown)).toMatchObject({ error: { code: -32602 } });
       expect(admitResource).not.toHaveBeenCalled();
     } finally {
       await app.close();

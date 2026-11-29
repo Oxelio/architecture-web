@@ -19,6 +19,7 @@ import { z } from "zod";
 
 import { mcpMetadataPath, type McpOptions, mcpPath } from "#config/mcp.config";
 
+import { mcpAppMimeType, mcpAppUri } from "./mcp-app-resource.js";
 import {
   admissionFailure,
   type McpAdmit,
@@ -72,6 +73,21 @@ interface PreparedTool {
   readonly tool: McpTool;
   readonly args: Record<string, unknown>;
 }
+interface McpProtocolContent {
+  readonly tools: ReadonlyMap<McpToolName, McpTool>;
+  readonly appHtml?: string;
+}
+
+const appResourceMeta = {
+  ui: {
+    csp: {
+      connectDomains: [],
+      resourceDomains: [],
+      frameDomains: [],
+      baseUriDomains: [],
+    },
+  },
+};
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -195,10 +211,16 @@ function acceptsStreamableHttp(accept: string | undefined) {
 }
 
 function createProtocolServer(
-  tools: ReadonlyMap<McpToolName, McpTool>,
+  { tools, appHtml }: McpProtocolContent,
   invocation: ToolInvocation | undefined,
 ) {
   const server = new McpServer({ name: "Architecture Web", version: "1.0.0" });
+  if (appHtml !== undefined) {
+    const resource = { mimeType: mcpAppMimeType, _meta: appResourceMeta };
+    server.registerResource("account_preferences", mcpAppUri, resource, () => ({
+      contents: [{ uri: mcpAppUri, text: appHtml, ...resource }],
+    }));
+  }
   for (const tool of tools.values()) {
     const { permission } = mcpToolPolicy[tool.name];
     server.registerTool(
@@ -207,7 +229,13 @@ function createProtocolServer(
         description: tool.description,
         inputSchema: tool.inputSchema,
         ...(tool.annotations && { annotations: tool.annotations }),
-        _meta: { securitySchemes: [{ type: "oauth2", scopes: [permission] }] },
+        _meta: {
+          securitySchemes: [{ type: "oauth2", scopes: [permission] }],
+          ...(appHtml !== undefined &&
+            tool.name !== "set_notification_preference" && {
+              ui: { resourceUri: mcpAppUri },
+            }),
+        },
       },
       () => {
         if (invocation?.tool !== tool) {
@@ -224,7 +252,7 @@ async function serveProtocol(
   request: FastifyRequest,
   reply: FastifyReply,
   options: McpOptions,
-  tools: ReadonlyMap<McpToolName, McpTool>,
+  protocol: McpProtocolContent,
   authorize?: () => Promise<ToolInvocation | undefined>,
 ) {
   const { signal, id } = request.mcpContext;
@@ -240,7 +268,7 @@ async function serveProtocol(
       if (reply.sent || signal.aborted || reply.raw.destroyed) {
         throw new Error("MCP request ended before dispatch");
       }
-      return createProtocolServer(tools, invocation);
+      return createProtocolServer(protocol, invocation);
     },
     { maxRequestBodySize: bodyLimit, keepAliveMs: 0, onerror: () => undefined },
   );
@@ -464,7 +492,7 @@ function handlePost(
   reply: FastifyReply,
   options: McpOptions,
   admit: McpAdmit,
-  tools: ReadonlyMap<McpToolName, McpTool>,
+  protocol: McpProtocolContent,
 ) {
   const message = prepareMessage(request.body);
   if (!message) {
@@ -481,7 +509,7 @@ function handlePost(
     isJSONRPCNotification(message) &&
     message.method === "notifications/initialized"
   ) {
-    return serveProtocol(request, reply, options, tools);
+    return serveProtocol(request, reply, options, protocol);
   }
   if (!isJSONRPCRequest(message)) {
     return invalidInput(reply);
@@ -489,8 +517,10 @@ function handlePost(
 
   const { id, method, params } = message;
   request.mcpContext.id = id;
-  if (["tools/list", "ping"].includes(method)) {
-    return serveProtocol(request, reply, options, tools);
+  if (
+    ["tools/list", "resources/list", "resources/read", "ping"].includes(method)
+  ) {
+    return serveProtocol(request, reply, options, protocol);
   }
   if (
     !isInitializeRequest(message) &&
@@ -499,11 +529,13 @@ function handlePost(
     return failure(reply, 400, -32601, "Unknown MCP method", id);
   }
   const prepared =
-    method === "tools/call" ? prepareTool(params, tools, reply, id) : undefined;
+    method === "tools/call"
+      ? prepareTool(params, protocol.tools, reply, id)
+      : undefined;
   if (method === "tools/call" && !prepared) {
     return reply;
   }
-  return serveProtocol(request, reply, options, tools, () =>
+  return serveProtocol(request, reply, options, protocol, () =>
     authorizeInvocation(request, reply, options, admit, id, prepared),
   );
 }
@@ -513,8 +545,12 @@ export function buildMcpRoutes(
   admit: McpAdmit,
   requestBudget: number,
   registeredTools: readonly McpTool[] = [],
+  appHtml?: string,
 ): FastifyPluginCallback {
-  const tools = new Map(registeredTools.map((tool) => [tool.name, tool]));
+  const protocol: McpProtocolContent = {
+    tools: new Map(registeredTools.map((tool) => [tool.name, tool])),
+    ...(appHtml !== undefined && { appHtml }),
+  };
   return (app, _opts, done) => {
     app.decorateRequest("mcpContext");
     app.addHook("onRequest", (request, reply, next) => {
@@ -568,7 +604,7 @@ export function buildMcpRoutes(
           next();
         },
       },
-      (request, reply) => handlePost(request, reply, options, admit, tools),
+      (request, reply) => handlePost(request, reply, options, admit, protocol),
     );
     app.route({
       ...route,

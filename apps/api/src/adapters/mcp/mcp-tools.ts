@@ -4,13 +4,14 @@ import type { CallToolResult } from "@modelcontextprotocol/server";
 import { z } from "zod";
 
 import type { McpTool } from "./mcp.routes.js";
+import {
+  type AccountSummary,
+  notificationChannels,
+  type PreferenceSnapshot,
+  preferenceState,
+} from "./mcp-tool-contract.js";
 
-const channels = ["email", "slack", "sms"] as const;
 const noArguments = z.strictObject({});
-const preferenceInput = z.strictObject({
-  channel: z.enum(channels),
-  enabled: z.boolean(),
-});
 const deliveryNotice =
   "Delivery depends on configured destinations, providers and eligibility. Mandatory security notifications remain governed by their existing policy.";
 
@@ -59,7 +60,7 @@ export function buildMcpTools(
             identifier,
             ...(email !== null && { emailVerified: isEmailVerified }),
             creationDate,
-          },
+          } satisfies AccountSummary,
           `Account: ${identifier}. Created: ${creationDate}.${emailState}`,
         );
       },
@@ -76,7 +77,7 @@ export function buildMcpTools(
         if (!result.success) {
           throw new Error("Notification preference read failed");
         }
-        const preferences = channels.map((channel) => ({
+        const preferences = notificationChannels.map((channel) => ({
           channel,
           enabled:
             result.value.find((preference) => preference.channel === channel)
@@ -90,7 +91,7 @@ export function buildMcpTools(
           )
           .join(", ");
         return toolResult(
-          { preferences, canChange },
+          { preferences, canChange } satisfies PreferenceSnapshot,
           `Optional preferences: ${summary}. Preference changes are ${canChange ? "authorized" : "unavailable"} with the current connection. ${deliveryNotice}`,
         );
       },
@@ -104,9 +105,9 @@ export function buildMcpTools(
         destructiveHint: false,
         idempotentHint: true,
       },
-      inputSchema: preferenceInput,
+      inputSchema: preferenceState,
       async execute({ accountId }, args) {
-        const desired = preferenceInput.parse(args);
+        const desired = preferenceState.parse(args);
         const result = await notifications.updatePreference.execute({
           actorUserId: accountId,
           ...desired,
