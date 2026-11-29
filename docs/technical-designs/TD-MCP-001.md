@@ -29,10 +29,12 @@ provides the OAuth and IAM boundary in [ADR-0012](../architecture/decisions/0012
 This design relies on the [Human Functional Approval](https://github.com/Oxelio/architecture-web/issues/214#issuecomment-7245223476)
 and evaluates the [existing technical exploration](https://github.com/Oxelio/architecture-web/issues/214#issuecomment-7245252497).
 The [maintainer's D01–D08 decision](https://github.com/Oxelio/architecture-web/issues/214#issuecomment-7249814824)
-accepts the orientations subject to targeted verification and applicable gates.
-This design remains Proposed for independent review. The bounded hosted
-experiment is closed. Section 15 records the demonstrated behavior and
-sections 18–19 identify what remains to be decided or validated.
+accepts the orientations subject to verification and applicable gates. The
+[independent Technical Design review](https://github.com/Oxelio/architecture-web/pull/227#pullrequestreview-6103445270)
+and the [maintainer's residual-risk acceptance](https://github.com/Oxelio/architecture-web/issues/214#issuecomment-7257852523)
+establish how to carry the remaining ChatGPT compatibility risk into definitive
+synthetic validation. Broad feasibility exploration is closed. This design
+remains Proposed for focused independent closure review.
 
 ## 1. Authorized behavior and constraints
 
@@ -85,29 +87,54 @@ from the same enriched evaluation. Pass the presented credential, the
 configured resource, the operation permission and the existing request
 deadline. Evaluate once per protected operation and distinguish these outcomes.
 
-- Admitted actor returns only the account identity needed by the application.
-- Missing or unusable credential covers absence, expiry, wrong audience,
-  revoked grant or unusable client or account state.
+- Admitted returns the minimal account actor and any requested advisory
+  capability for that response.
+- Missing credential and unusable presented credential are distinguishable
+  within one failure category. Unusable includes invalid or expired artifacts,
+  wrong audience, invalid family or grant lifecycle, missing current required
+  entitlement, disabled client and ineligible account.
 - Recoverable insufficient permission covers a usable credential that lacks
   the effective permission and whose current client policy allows consent for
   it. Return only the operation permission as a recovery hint.
 - Insufficient permission without recovery covers a usable credential for
-  which consent cannot make the required operation available.
-- Technical failure propagates separately. Timeouts, unavailable dependencies
-  and unexpected failures fail closed without an authorization decision or
-  a business-denial classification.
+  which the client and resource policy do not permit consent for the operation.
+  Neither insufficient-permission result carries an actor usable for dispatch.
+- Technical failure propagates separately. Budget exhaustion, unavailable
+  dependencies, transaction failure and unexpected errors fail closed. No
+  operation is admitted and no consent challenge or business denial is issued
+  for such a failure.
 
-Within the existing bounded shared transaction, verify credential provenance,
-resource and family and evaluate current client, grant and account authority.
-Intersect effective entitlement with the presented scope. IAM distinguishes an
-unusable credential or invalidated grant from a usable connection lacking an
-operation permission. Exercise both cases when the effective scope is empty.
-Preserve existing lock order, primary reads, deadline, denial Audit ownership,
-privacy projection and actor attribution. MCP receives the decision and minimal
-admitted actor. Keep credential artifacts, client policy, grant identifiers and
-generations inside IAM/OAuth. A preference read may expose an advisory write
-capability derived from the same IAM read for that response. A subsequent
-mutation requires fresh admission and never relies on that advisory value.
+Within the existing bounded shared transaction, the trusted OAuth bridge
+verifies credential provenance, audience and family. IAM verifies the account,
+client policy and grant lifecycle, then resolves the current grant permissions
+that are allowed by the policy and match the issued permission generations.
+Check the required entitlements under the existing lifecycle rules before
+intersecting those permissions with the actual token scope. Classify an empty
+effective scope by the underlying checks. Invalid authority or lineage yields
+an unusable credential. If those checks succeed and the intersection is empty,
+use the same insufficient-permission decision as for a nonempty intersection
+missing the operation permission. Consent recovery depends on current policy
+for that specific permission. It never repairs invalid lineage or restores
+permissions to an old credential.
+
+Use the existing primary reads, lock order and request deadline without a
+nested independent transaction or a restarted budget. Preserve the existing
+IAM-to-Audit denial path and trusted attribution. Record a genuine denial once
+with the current privacy projection, including anonymous attribution when
+there is no verified subject. Technical failures follow operational error
+handling. Preserve the current Audit acceptance policy for actual denials.
+The legacy `OAuthProvider.admit` projection returns the existing actor or
+refusal and propagates technical failures, with no second evaluation or Audit
+record. Keep credential artifacts, full scopes, client policy, grant identifiers
+and generations inside IAM/OAuth.
+
+For an admitted preference read, IAM can return an advisory write boolean for
+`notifications.preferences.write` from the same effective-scope evaluation
+and snapshot as the read decision. It is true only when that credential can
+currently satisfy the write permission. Policy eligibility for a future consent
+request does not imply effective write. Use it for `canChange` in both text and
+Apps results. Each mutation requires fresh authoritative admission, including
+after withdrawal or revocation while a view is open.
 
 ## 6. Adapters and composition
 
@@ -246,35 +273,30 @@ rotation and rollback, logging, retained data, failover and restore.
 
 ## 14. Error and failure handling
 
-| Condition                                           | Proposed HTTP profile                                                                                                        | Hosted pilot tool-result profile                                                    |
-| --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| Missing or unusable credential                      | 401 with resource metadata and minimal bootstrap scope                                                                       | Sanitized error plus the equivalent `mcp/www_authenticate` challenge                |
-| Usable credential with insufficient effective scope | 403 with `insufficient_scope` and the operation scope when the client's policy permits it                                    | Sanitized error and the equivalent incremental challenge for an available extension |
-| Permission outside the current client policy        | 403 with no upgrade hint                                                                                                     | Sanitized denial without a reauthorization prompt                                   |
-| Invalid tool input                                  | Bounded parsing or SDK validation refusal                                                                                    | Sanitized input error                                                               |
-| Authorization or application dependency failure     | 503 at the HTTP boundary when the response is uncommitted. If dispatch has begun, return a sanitized temporary tool failure. | Temporary tool failure without a reauthorization prompt                             |
+| Condition                                | Reference HTTP mapping                                                                                    | Candidate tool-result compatibility mapping                          |
+| ---------------------------------------- | --------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| Missing or unusable credential           | 401 with resource metadata and minimal bootstrap scope                                                    | Sanitized error plus the equivalent `mcp/www_authenticate` challenge |
+| Insufficient permission with recovery    | 403 with `insufficient_scope` and only the required operation scope                                       | Sanitized error and the equivalent incremental challenge             |
+| Insufficient permission without recovery | 403 with no upgrade hint                                                                                  | Sanitized denial without a reauthorization prompt                    |
+| Invalid tool input                       | Bounded parsing or SDK validation refusal                                                                 | Sanitized input error                                                |
+| Authorization or application failure     | 503 for dependency failures before the response is committed. Unexpected failures use API error handling. | Sanitized temporary tool failure without a reauthorization prompt    |
 
-Use the standard HTTP challenge as the production reference. The synthetic
-HTTP profile challenges the initialization request and a protected tool when
-credentials are missing or unusable. Initial linking advertises the minimal
-bootstrap scope even for an optional tool. A missing credential challenge
-omits the OAuth error code. An unusable presented credential returns
-`invalid_token`. Recoverable extension advertises the operation scope. Use one challenge in
-a response and suppress recovery for permanent policy refusal, invalid input
-and technical failure. A dependency failure after dispatch becomes a temporary
-tool failure only where the HTTP response can no longer express it.
+Use standard HTTP challenges as the production reference. Challenge missing
+or unusable credentials at initialization and at protected operations. Initial
+linking advertises the minimal bootstrap scope even for an optional tool. A
+missing credential challenge omits the OAuth error code. An unusable presented
+credential returns `invalid_token`. A usable credential with insufficient
+permission remains a 403. Emit one challenge per response, only for an outcome
+with a recovery path. If a dependency failure can no longer be expressed at
+the HTTP boundary, return a sanitized temporary tool failure where possible.
 
-The hosted experiment selects either envelope in startup configuration on the
-same canonical route. No client-controlled mode and no dual challenges. Do not
-add a production compatibility exception until evidence identifies the exact
-host and boundary that need it. The raw pinned SDK response emits per-tool
-`_meta.securitySchemes` without a top-level mirror. The current OpenAI guide
-uses that nested field and documents tool-result linking. The hosted HTTP
-pilot connected and called protected tools. Its recoverable 403 reached a host
-reconnect prompt, which the host labelled as expiry even though the read
-credential was still usable. The resulting authorization request included
-unrelated scopes. Review compatibility at that boundary. The evidence does
-not establish that a tool-result answer would improve either outcome.
+The spike selects one envelope at startup on the same canonical route. In the
+definitive design, a tool-result mapping is conditional on executable evidence
+and independent design review of the specific host and protocol boundary that
+needs it (section 18). Any approved mapping is server-selected and consumes the
+same IAM decision and recovery hint as HTTP. It never trusts a client-provided
+mode or emits both challenges for the same refusal. Keep the tool's
+`_meta.securitySchemes` aligned with its single operation permission.
 [OpenAI authentication guide](https://developers.openai.com/plugins/build/auth)
 
 ## 15. Validation strategy
@@ -305,7 +327,7 @@ to the listed check and does not complete the referenced acceptance criterion.
 | Hosted cancellation, explicit mutation/refusal, writable or stale Apps, and revocation (AC-06, AC-07, AC-09–11) | NOT RUN | The maintainer ended the pilot before these cases. Pilot teardown is closure evidence only.                                                                                                                                                        |
 | Hosted tool-result comparison                                                                                   | NOT RUN | The standard HTTP path linked, called the protected tool and reached first-party consent for recovery. The second envelope was not exercised.                                                                                                      |
 | Second client OAuth and protected read (part of AC-13)                                                          | PASS    | Inspector Web 2.17.0 automatically selected read on loopback, completed consent and exchange with a registered HTTPS callback, and returned a protected read. Inspector CLI requires an HTTP callback and is incompatible with the issuer profile. |
-| Complete private acceptance with two clients (AC-13)                                                            | BLOCKED | Read feasibility is demonstrated in both clients. The hosted scope and feedback mismatch needs an explicit disposition. Hosted write and stale-authority behavior still need validation.                                                           |
+| Complete private acceptance with two clients (AC-13)                                                            | BLOCKED | Read feasibility is demonstrated in both clients. The scope and feedback mismatch, hosted write and stale-authority behavior still need definitive validation under the accepted disposition in section 18.                                        |
 | Definitive policy, runtime and activation validation (including AC-05)                                          | NOT RUN | Verify notification and Audit semantics under the production composition, the full error/privacy matrix, localization, accessibility, deployment and activation.                                                                                   |
 
 Earlier empty binary probes received HTTP 415 locally and at ingress. The
@@ -313,30 +335,62 @@ bound HTTP pilot also observed 415 alongside successful JSON MCP traffic.
 Request type and compatibility constraints remain unchanged. The earlier
 hosted run also probed OpenID discovery and proceeded with RFC 8414 discovery.
 
-### Remaining validation
+### Definitive functional and interoperability validation
 
-Retain the [targeted checklist](../../scripts/spikes/mcp/pilot.md#targeted-hosted-experiment)
-for fresh, bounded synthetic verification. Reuse the existing successful
-link, protected read, read-only view and refusal evidence. If the design review
-needs to distinguish the transport envelope from the host's scope selection,
-compare only the failed bootstrap and extension cases against the tool-result
-envelope. Verify the actual requested and granted scopes, error presentation
-and retry bounds. Do not use an unrelated optional permission as a workaround.
+Trace evidence from the definitive candidate to every AC-01–AC-13 in
+SF-MCP-001. The feasibility results above apply only to their recorded
+candidates and checks. Cover the following on the definitive composition:
 
-The validation plan must cover OAuth cancellation, intent without a mutation,
-explicit single-channel write and cancelled or refused write, rendered
-write/read parity, withdrawal, stale controls and hosted revoked access.
-Keep the second client's recorded loopback qualification and preserve the
-remaining AC-13 acceptance coverage. Any new external fixture window needs
-its own authorization.
+- **Admission and isolation (AC-01, AC-02, AC-08–AC-10, AC-12).** Verify legacy
+  caller compatibility, one evaluation per operation, trusted attribution and
+  denial Audit, required entitlement loss, empty effective scope with valid
+  or invalid authority, recoverable and unrecoverable refusal, concurrency and
+  dependency failure. Verify that technical failures and non-admitted
+  requests cannot invoke an application operation or report success. Exercise
+  grant restriction and revocation while a view remains open and with old
+  credentials, including refresh.
+- **Projection, policy and parity (AC-03–AC-05, AC-08, AC-11, AC-12).** Verify
+  minimized account data, defaults and delivery availability, mandatory
+  security notifications and Audit, and matching read and write results in
+  text and Apps. Cover read-only, writable and stale controls, accessibility
+  and localization. Test that the advisory write boolean follows effective
+  scope as permissions are absent, granted or withdrawn and that a stale
+  positive value never authorizes a mutation.
+- **Mutation intent and outcome (AC-06, AC-07, AC-10, AC-11).** Verify an
+  explicit single-channel desired state, repeat and readback, unchanged other
+  channels, recommendations without mutation, refusal and cancellation. Cover
+  host confirmation refusal and cancellation where applicable.
+- **Private client experiences (AC-01, AC-08–AC-11, AC-13).** Complete the
+  approved journeys with ChatGPT and at least one other compatible client.
+  Preserve Inspector Web's loopback qualification as prior evidence. Exercise
+  connection and refresh, partial consent, targeted extension, OAuth refusal
+  and cancellation, continued use of unaffected permissions, and effective
+  revocation. Include protocol negotiation, representation and ingress limits
+  for the supported client builds.
 
-Definitive validation expands this evidence to IAM admission compatibility and
-one evaluation, token lifecycle, isolation, consent and recovery, locks and
-timeouts, notification and Audit semantics, protocol negotiation, deployed
-proxy and request limits, and acceptance criteria AC-01–AC-13.
+Use the [targeted pilot checklist](../../scripts/spikes/mcp/pilot.md#targeted-hosted-experiment)
+as reference for the bounded ChatGPT investigation in section 18. Reuse the
+successful pilot observations to focus diagnosis on the observed scope and
+feedback mismatch. Definitive acceptance evidence still refers to the definitive
+candidate. Any new external fixture window requires separate authorization.
 
-Code integration, synthetic activation and real-account activation are separate
-checkpoints. Real-account activation also requires the
+### Delivery and activation checkpoints
+
+- **Implementation readiness** follows focused closure review, Task Planning
+  and formal Readiness Review. It evaluates whether the design and remaining
+  verification can be executed with named owners and gates.
+- **Code integration** follows the applicable repository review and pre-merge
+  validation gates. The production adapter remains disabled by default.
+- **Synthetic activation** uses explicit, valid configuration with disposable
+  accounts and isolated data. Hosted activation obeys the compatibility and
+  write gates in section 18. Synthetic validation supplies the interoperability
+  evidence required by SF-MCP-001.
+- **Real-account activation** requires the applicable functional and
+  operational evidence, real ingress and configuration validation, and the
+  separate activation decision. This Work's design and synthetic validation
+  authorize no real-account exposure.
+
+Real-account activation also requires the
 [accepted Work #215 activation obligations](https://github.com/Oxelio/architecture-web/issues/215#issuecomment-7243785996).
 Measure representative concurrent fan-out and lock waits and gather
 complementary independent-process race evidence. Track inherited dependency
@@ -361,45 +415,80 @@ for API-local inbound placement and runtime composition. ADR-0012 continues to
 govern the issuer and grant authority. Current-state documentation is updated
 after an accepted design becomes effective.
 
-## 18. Risks and unresolved technical decisions
+## 18. Residual risks and decision rules
 
-- The recommended reference remains standard HTTP. It supports the observed
-  link, protected read and permission recovery prompt, while current ChatGPT
-  scope selection and feedback do not satisfy the agreed least-scope and
-  distinguishable-outcome expectations. Review whether the host can honour
-  the existing policy through a supported configuration. Consider a
-  server-selected tool-result compatibility profile only if comparative
-  evidence isolates a benefit. Either profile consumes the same IAM decision.
-- If the available host cannot honour the approved experience, route the
-  compatibility disposition to the functional owner. Keep the incompatible
-  host capability disabled pending that decision and the applicable evidence.
-  A narrower activation does not satisfy the approved private experience or
-  AC-13 on its own. A scope change requires Human Functional Approval.
-- Require explicit-intent, refusal/cancellation and stale-authority evidence
-  before hosted write activation. Credentials, a working read and Apps
-  rendering do not attest intent. Do not introduce systematic first-party
-  step-up through this design.
-- Review the enriched IAM admission contract, especially empty effective scope,
-  Audit attribution and technical failures, with existing callers and the
-  separately reviewed OAuth correction. SDK-version behavior, shared-runtime
-  contention and the inherited Work #215 obligations remain relevant.
-- The standalone spike, locked test dependencies and guide remain the
-  reproducible evidence. Provider-artifact access and synthetic seeding stay
-  out of production. Replace the pertinent evidence with production-facing
-  tests during implementation and reassess retention of the standalone harness.
+### Accepted ChatGPT compatibility disposition
+
+The [maintainer's acceptance](https://github.com/Oxelio/architecture-web/issues/214#issuecomment-7257852523)
+closes the design-time disposition following the
+[independent review](https://github.com/Oxelio/architecture-web/pull/227#pullrequestreview-6103445270).
+The remaining host behavior is a bounded definitive synthetic validation risk.
+The failed observations in section 15 remain failures. SF-MCP-001, all its
+criteria and all applicable gates continue to govern completion and activation.
+
+1. The functional and interoperability validation owner records the tested
+   host build and supported configuration, including any configured scope.
+   Run the reference HTTP profile first. On the unsuccessful bootstrap and
+   extension paths, capture actual requested and granted scopes and visible
+   recovery outcomes. Verify minimal bootstrap, extension only for the
+   requested operation, a distinguishable permission refusal and no retry loop
+   or unrelated optional grant. If supported host configuration satisfies
+   these checks, retain standard HTTP for that host.
+2. If the mismatch persists and the envelope could account for it, compare the
+   affected exchanges with the tool-result mapping under the same IAM policy
+   and equivalent host configuration. The Software Architect and independent
+   design reviewer assess whether executable evidence isolates a benefit at a
+   specific boundary and demonstrates the same permission, consent and failure
+   guarantees. Only that reviewed, server-selected mapping may proceed.
+3. If neither supported configuration nor an evidenced, reviewed mapping can
+   deliver the approved behavior, the validation owner records the failing
+   criteria and escalates to the functional owner. The maintainer owns the
+   residual-risk disposition. The functional owner resolves the product
+   impact, with Human Functional Approval required for any change to approved
+   behavior. The activation owner keeps incompatible capabilities disabled
+   pending that resolution and passing evidence. A read-only activation alone
+   leaves AC-13 and Work completion outstanding.
+
+Throughout validation preserve independent permissions and explicit consent.
+Keep hosted write disabled outside the specifically authorized synthetic tests
+until evidence covers explicit intent, refusal and cancellation, independent
+permission enforcement and stale or revoked authorization. Hosted read
+success, OAuth credentials and Apps rendering cannot attest write intent.
+
+### Other residual risks and spike disposition
+
+SDK and host version compatibility, shared-runtime contention and the
+inherited Work #215 obligations remain in the validation and activation plan.
+The separately reviewable D07 OAuth correction preserves the existing issuer
+profile and does not depend on the MCP adapter or its activation.
+
+Retain `scripts/spikes/mcp` with its locked dependencies, tests and guide as
+reproducible feasibility evidence through definitive validation. The harness
+stays outside production composition and deployment. Do not promote its
+provider-artifact inspection, synthetic seeding or ingress launcher to
+production. Use production-facing tests for definitive acceptance. Once those
+tests cover the corresponding behavior, the design and validation owners can
+review whether to retire the standalone harness while preserving the commit
+and Work evidence links.
 
 ## 19. Task-planning inputs
 
-The bounded exploration can close and the review of this Proposed Technical
-Design can proceed. Resolve or explicitly disposition the host compatibility
-finding under existing functional authority before treating the approved
-increment as executable. Independent review should assess the IAM decision
-seam and the selected transport mapping, confirm how the hosted mismatch
-will be handled, and distinguish validation gates from activation gates.
+The six proposed execution boundaries below reference the design and its gates.
+Confirm the boundaries and native dependencies in Task Planning after focused
+independent closure review and before formal Readiness Review.
 
-Once the Technical Design resolves the material decisions, the implementation
-plan can sequence the IAM admission contract and compatibility tests, Fastify
-composition and discovery, tool contracts, Apps integration, and the acceptance
-and operational validation packages. Use the delivery profile to plan Tasks
-before the formal Readiness Review. Review code integration and real-account
-activation separately. This handoff does not establish a Readiness result.
+| Execution boundary                            | Design references and sequencing                                                                                       |
+| --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| Authoritative IAM resource admission          | Sections 5 and 9. Establish the single admission decision and legacy projection before protected dispatch.             |
+| MCP inbound adapter and runtime composition   | Sections 6–9 and 12–14. Compose ingress, discovery and protocol handling around that IAM boundary.                     |
+| Account and notification MCP tools            | Sections 3–5 and 8–11. Wire the public application operations through the admission and dispatch contracts.            |
+| Interactive MCP Apps experience               | Sections 4, 7, 8 and 11. Build on the tool results, advisory capability and shared projections.                        |
+| Functional and interoperability validation    | Sections 15 and 18. Exercise the composed tools and Apps on the definitive synthetic candidate and record AC evidence. |
+| Operational security and activation readiness | Sections 6, 11, 13, 15 and 18. Verify the composed runtime, independent-process evidence and activation safeguards.    |
+
+The closure review should verify the IAM admission classification and
+advisory snapshot, the limits and ownership of the compatibility disposition,
+and the separate readiness, integration and activation gates. The Task plan
+references this design and the approved functional owner. It does not need a
+new broad feasibility phase or an approved alternative protocol mapping to
+describe the reference implementation.
