@@ -9,7 +9,10 @@ import { once } from "node:events";
 import { request as httpRequest } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 
-import type { SecurityEventRecorder } from "@architecture/iam/application";
+import {
+  DelegatedAuthorization,
+  type SecurityEventRecorder,
+} from "@architecture/iam/application";
 import {
   ClientApplication,
   SessionEntity,
@@ -209,7 +212,7 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       }
     });
 
-    async function fixture() {
+    async function fixture(required = ["read"], optional = ["write"]) {
       const userId = UserIdentifierValueObject.generate();
       const accountId = userId.value;
       const created = ClientApplication.register(
@@ -239,9 +242,7 @@ describe.skipIf(!databaseUrl || !redisUrl)(
         enabled: true,
         revision: 1,
         redirectUris: [redirect],
-        policies: [
-          { resourceId: resource.id, required: ["read"], optional: ["write"] },
-        ],
+        policies: [{ resourceId: resource.id, required, optional }],
       });
       await store.write(null, (writer) => writer.saveClient(client, accountId));
       async function newSession() {
@@ -520,6 +521,185 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       });
     }
 
+    function admitResource(
+      tokenValue: string | undefined,
+      permission: string,
+      overrides: Partial<Parameters<OAuthProvider["admitResource"]>[0]> = {},
+    ) {
+      return runtime.oauth.admitResource({
+        token: tokenValue,
+        resourceId: resource.id,
+        permission,
+        deadline: performance.now() + 3_000,
+        ...overrides,
+      });
+    }
+
+    it("classifies real OAuth admissions, evaluates legacy callers once and records only safe denial evidence", async () => {
+      const { accountId, sid, client } = await fixture();
+      const user = browser(sid.value);
+      const id = client.state.publicId;
+      const code = await approve(user, await prompt(id, user), ["read"]);
+      const issued = await tokens(await exchange(id, code));
+      await sessions.delete(sid);
+      record.mockClear();
+
+      expect(
+        await admitResource(issued.access_token, "read", {
+          advisoryPermission: "write",
+        }),
+      ).toEqual({
+        success: true,
+        value: { accountId, advisoryPermissionGranted: false },
+      });
+      expect(record).not.toHaveBeenCalled();
+      expect(await admitResource(issued.access_token, "write")).toEqual({
+        success: false,
+        error: {
+          code: "delegated_authorization.insufficient_permission",
+          recoveryPermission: "write",
+        },
+      });
+      expect(record).toHaveBeenCalledExactlyOnceWith(
+        "iam.delegated-authorization-denied",
+        "denied",
+        { actorType: "user", actorId: accountId, subjectId: accountId },
+        { reason: "resource_admission_denied" },
+      );
+      record.mockClear();
+      expect(await admitResource(issued.access_token, "other")).toEqual({
+        success: false,
+        error: { code: "delegated_authorization.insufficient_permission" },
+      });
+      expect(await admitResource(undefined, "read")).toEqual({
+        success: false,
+        error: { code: "delegated_authorization.missing_credential" },
+      });
+      expect(await admitResource(issued.refresh_token, "read")).toEqual({
+        success: false,
+        error: { code: "delegated_authorization.unusable_credential" },
+      });
+      expect(
+        await admitResource(issued.access_token, "read", {
+          resourceId: "different-resource",
+        }),
+      ).toEqual({
+        success: false,
+        error: { code: "delegated_authorization.unusable_credential" },
+      });
+      expect(record.mock.calls.map(([, , actor]) => actor)).toEqual([
+        { actorType: "user", actorId: accountId, subjectId: accountId },
+        { actorType: "anonymous" },
+        { actorType: "anonymous" },
+        { actorType: "user", actorId: accountId, subjectId: accountId },
+      ]);
+
+      const evaluate = vi.spyOn(
+        DelegatedAuthorization.prototype,
+        "evaluateAdmission",
+      );
+      const protocolEntitlements = vi.spyOn(
+        DelegatedAuthorization.prototype,
+        "currentEntitlements",
+      );
+      try {
+        record.mockClear();
+        expect(
+          await admit(runtime.oauth, issued.access_token, "write"),
+        ).toBeUndefined();
+        expect(evaluate).toHaveBeenCalledTimes(1);
+        expect(protocolEntitlements).not.toHaveBeenCalled();
+        expect(record).toHaveBeenCalledTimes(1);
+        expect(await admit(runtime.oauth, issued.access_token, "read")).toEqual(
+          { accountId },
+        );
+      } finally {
+        evaluate.mockRestore();
+        protocolEntitlements.mockRestore();
+      }
+    });
+
+    it("only offers recovery for an empty effective scope while the grant and required entitlements remain valid", async () => {
+      const { accountId, sid, client } = await fixture([], ["read", "write"]);
+      const user = browser(sid.value);
+      const id = client.state.publicId;
+      const code = await approve(user, await prompt(id, user), ["write"]);
+      const issued = await tokens(await exchange(id, code));
+      await store.write(accountId, async (writer) => {
+        const grant = await writer.activeGrant({
+          accountId,
+          clientId: client.state.id,
+          resourceId: resource.id,
+        });
+        if (!grant) {
+          throw new Error("Missing fixture grant");
+        }
+        await writer.saveGrantRestriction(
+          grant.withdraw("write", [], new Date()),
+          {
+            permission: "write",
+          },
+        );
+      });
+      expect(await admitResource(issued.access_token, "read")).toEqual({
+        success: false,
+        error: {
+          code: "delegated_authorization.insufficient_permission",
+          recoveryPermission: "read",
+        },
+      });
+      await store.write(accountId, (writer) =>
+        writer.revokeAccountGrants(accountId),
+      );
+      expect(await admitResource(issued.access_token, "read")).toEqual({
+        success: false,
+        error: { code: "delegated_authorization.unusable_credential" },
+      });
+    });
+
+    it("refuses a surviving optional entitlement when its required generation is no longer current", async () => {
+      const { accountId, sid, client } = await fixture();
+      const user = browser(sid.value);
+      const id = client.state.publicId;
+      const code = await approve(user, await prompt(id, user));
+      const issued = await tokens(await exchange(id, code));
+      const grant = await store.read((reader) =>
+        reader.activeGrant({
+          accountId,
+          clientId: client.state.id,
+          resourceId: resource.id,
+        }),
+      );
+      if (!grant) {
+        throw new Error("Missing fixture grant");
+      }
+      // Isolate required-generation loss while retaining the optional grant and provider family.
+      await db
+        .updateTable("iam_delegated_grants")
+        .set({
+          permissions: JSON.stringify(
+            grant.state.permissions.map((permission) =>
+              permission.code === "read"
+                ? { ...permission, generation: randomUUID() }
+                : permission,
+            ),
+          ),
+        })
+        .where("id", "=", grant.state.id)
+        .execute();
+      record.mockClear();
+      expect(await admitResource(issued.access_token, "write")).toEqual({
+        success: false,
+        error: { code: "delegated_authorization.unusable_credential" },
+      });
+      expect(record).toHaveBeenCalledExactlyOnceWith(
+        "iam.delegated-authorization-denied",
+        "denied",
+        { actorType: "anonymous" },
+        { reason: "resource_admission_denied" },
+      );
+    });
+
     it("validates discovery, admission, authorization inputs and browser session binding", async () => {
       const { sid, client, newSession } = await fixture();
       const user = browser();
@@ -768,6 +948,9 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       try {
         await Promise.race([held.promise, blocker]);
         await expect(
+          admitResource(issued.access_token, "read"),
+        ).rejects.toMatchObject({ code: "55P03" });
+        await expect(
           admit(runtime.oauth, issued.access_token, "read"),
         ).rejects.toMatchObject({ code: "55P03" });
         const response = await exchange(client.state.publicId, pendingCode);
@@ -778,6 +961,12 @@ describe.skipIf(!databaseUrl || !redisUrl)(
         release.resolve(undefined);
         await blocker;
       }
+      await expect(
+        admitResource(issued.access_token, "read", {
+          deadline: performance.now() - 1,
+        }),
+      ).rejects.toThrow();
+      expect(record).not.toHaveBeenCalled();
       expect(
         await admit(runtime.oauth, issued.access_token, "read"),
       ).toBeDefined();
@@ -880,6 +1069,14 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       const publicId = client.state.publicId;
       const code = await approve(user, await prompt(publicId, user));
       const initial = await tokens(await exchange(publicId, code));
+      expect(
+        await admitResource(initial.access_token, "read", {
+          advisoryPermission: "write",
+        }),
+      ).toEqual({
+        success: true,
+        value: { accountId, advisoryPermissionGranted: true },
+      });
       const grantId = await store.write(accountId, async (writer) => {
         const grant = await writer.activeGrant({
           accountId,
@@ -898,6 +1095,21 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       expect(
         await admit(runtime.oauth, initial.access_token, "write"),
       ).toBeUndefined();
+      expect(
+        await admitResource(initial.access_token, "read", {
+          advisoryPermission: "write",
+        }),
+      ).toEqual({
+        success: true,
+        value: { accountId, advisoryPermissionGranted: false },
+      });
+      expect(await admitResource(initial.access_token, "write")).toEqual({
+        success: false,
+        error: {
+          code: "delegated_authorization.insufficient_permission",
+          recoveryPermission: "write",
+        },
+      });
       await approve(user, await prompt(publicId, user));
       expect(
         await admit(runtime.oauth, initial.access_token, "write"),

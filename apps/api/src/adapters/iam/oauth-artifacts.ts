@@ -36,15 +36,20 @@ export function createOAuthArtifacts(
 ) {
   const byId = new Map(resources.map((resource) => [resource.id, resource]));
 
-  async function family(id: string) {
-    const context = transactions.current();
-    const row = await context.db
-      .selectFrom("iam_oauth_families")
+  async function activeFamily(id: string) {
+    return transactions
+      .current()
+      .db.selectFrom("iam_oauth_families")
       .selectAll()
       .where("id", "=", id)
       .where("revoked", "=", false)
       .where("expires_at", ">", new Date())
       .executeTakeFirst();
+  }
+
+  async function family(id: string) {
+    const context = transactions.current();
+    const row = await activeFamily(id);
     if (!row) {
       return;
     }
@@ -392,5 +397,27 @@ export function createOAuthArtifacts(
   }
 
   const adapter: AdapterConstructor = PostgresOAuthAdapter;
-  return { adapter, client, pending, capture, family };
+
+  async function accessTokenAuthority(id: string) {
+    const token = await new PostgresOAuthAdapter("AccessToken").find(id);
+    if (!token?.grantId) {
+      return;
+    }
+    const lineage = await activeFamily(token.grantId);
+    const resource = lineage && byId.get(lineage.authority.resourceId);
+    if (
+      !lineage ||
+      !resource ||
+      token.aud !== resource.uri ||
+      token.accountId !== lineage.account_id ||
+      lineage.authority.accountId !== lineage.account_id ||
+      lineage.authority.clientId !== lineage.client_id ||
+      lineage.authority.grantId !== lineage.grant_id
+    ) {
+      return;
+    }
+    return { credential: lineage.authority, scope: oauthScope(token.scope) };
+  }
+
+  return { adapter, client, pending, capture, family, accessTokenAuthority };
 }

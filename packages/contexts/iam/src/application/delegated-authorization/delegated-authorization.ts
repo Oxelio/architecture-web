@@ -13,6 +13,8 @@ import {
   type ConnectedAuthorization,
   type ConsentError,
   type ConsentRequest,
+  DelegatedAdmissionErrors as AdmissionErrors,
+  type DelegatedAdmissionEvaluation,
   type DelegatedAdmissionInput,
   type DelegatedAuthorizationApplication,
   type DelegatedAuthorizationDependencies,
@@ -160,32 +162,88 @@ export class DelegatedAuthorization {
     });
   }
 
-  /** Used under the caller's authoritative transaction for issuance, renewal and admission. */
-  async currentEntitlements(
+  private async currentAuthority(
     reader: DelegatedAuthorizationReader,
     credential: DelegatedCredentialAuthority,
   ) {
     if (!(await reader.eligibleAccount(credential.accountId))) {
-      return [];
+      return;
     }
     const context = await this.clientPolicy(reader, credential);
     if (!context?.client.state.enabled) {
-      return [];
+      return;
     }
     const grant = await reader.grant(credential.accountId, credential.grantId);
     if (
       grant?.state.clientId !== credential.clientId ||
-      grant.state.resourceId !== credential.resourceId
+      grant.state.resourceId !== credential.resourceId ||
+      grant.state.revokedAt
     ) {
-      return [];
+      return;
     }
     const allowed = [...context.policy.required, ...context.policy.optional];
     const current = grant.currentEntitlements(allowed, credential.entitlements);
     return context.policy.required.every((code) =>
       current.some((permission) => permission.code === code),
     )
-      ? current
-      : [];
+      ? { current, allowed }
+      : undefined;
+  }
+
+  /** Used under the caller's authoritative transaction for issuance and renewal. */
+  async currentEntitlements(
+    reader: DelegatedAuthorizationReader,
+    credential: DelegatedCredentialAuthority,
+  ) {
+    return (await this.currentAuthority(reader, credential))?.current ?? [];
+  }
+
+  async evaluateAdmission(
+    reader: DelegatedAuthorizationReader,
+    {
+      credential,
+      intendedResourceId,
+      permission,
+      scope,
+      advisoryPermission,
+    }: DelegatedAdmissionInput & { readonly advisoryPermission?: string },
+  ): Promise<DelegatedAdmissionEvaluation> {
+    const authority = await this.currentAuthority(reader, credential);
+    if (!authority) {
+      return { decision: Result.failure(AdmissionErrors.unusableCredential) };
+    }
+    const subjectId = credential.accountId;
+    if (credential.resourceId !== intendedResourceId) {
+      return {
+        decision: Result.failure(AdmissionErrors.unusableCredential),
+        subjectId,
+      };
+    }
+    const effective = new Set(
+      authority.current
+        .map(({ code }) => code)
+        .filter((code) => scope.includes(code)),
+    );
+    if (!effective.has(permission)) {
+      return {
+        decision: Result.failure({
+          ...AdmissionErrors.insufficientPermission,
+          ...(authority.allowed.includes(permission) && {
+            recoveryPermission: permission,
+          }),
+        }),
+        subjectId,
+      };
+    }
+    return {
+      decision: Result.success({
+        accountId: subjectId,
+        ...(advisoryPermission !== undefined && {
+          advisoryPermissionGranted: effective.has(advisoryPermission),
+        }),
+      }),
+      subjectId,
+    };
   }
 
   async admit(
@@ -205,9 +263,14 @@ export class DelegatedAuthorization {
     ) {
       return Result.failure(Errors.accessDenied);
     }
-    const current = await this.currentEntitlements(reader, credential);
-    return current.some(({ code }) => code === permission)
-      ? Result.success({ accountId: credential.accountId })
+    const { decision } = await this.evaluateAdmission(reader, {
+      credential,
+      intendedResourceId,
+      permission,
+      scope,
+    });
+    return decision.success
+      ? Result.success({ accountId: decision.value.accountId })
       : Result.failure(Errors.accessDenied);
   }
 }
