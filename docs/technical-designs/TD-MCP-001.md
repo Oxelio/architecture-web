@@ -28,6 +28,9 @@ context. The completed [Work #215](https://github.com/Oxelio/architecture-web/is
 provides the OAuth and IAM boundary in [ADR-0012](../architecture/decisions/0012-oauth-authorization-server-integration-and-grant-authority.md).
 This design relies on the [Human Functional Approval](https://github.com/Oxelio/architecture-web/issues/214#issuecomment-7245223476)
 and evaluates the [existing technical exploration](https://github.com/Oxelio/architecture-web/issues/214#issuecomment-7245252497).
+The [maintainer's D01–D08 decision](https://github.com/Oxelio/architecture-web/issues/214#issuecomment-7249814824)
+accepts the orientations subject to targeted verification and applicable gates.
+This design remains Proposed while material hosted outcomes are open.
 
 ## 1. Authorized behavior and constraints
 
@@ -52,9 +55,9 @@ public application operation.
 
 Use the current account, client, delegated grant and notification preference
 models. No additional domain model is needed for a tool, host or MCP view.
-The resource uses three separately declared permissions. Their identifiers are
-technical proposals. The approved initial policy direction requires preference
-read and makes account summary and preference write optional.
+The initial client policy requires `notifications.preferences.read` and
+allows `account.read` and `notifications.preferences.write` independently as
+optional. The resource catalog describes all three supported permissions.
 
 ## 4. Application responsibilities and use cases
 
@@ -64,39 +67,45 @@ read and makes account summary and preference write optional.
 | `get_notification_preferences` | Notifications `getPreferences`   | `notifications.preferences.read`  |
 | `set_notification_preference`  | Notifications `updatePreference` | `notifications.preferences.write` |
 
-Project the existing account result to only the approved fields. The spike uses
-a fully masked placeholder for an email-only account. The final display format
-remains open within the approved privacy constraint. Normalize absent preferences
-using the existing enabled default. Describe delivery availability as a separate
-concern. The single-channel mutation returns the desired state after the
-application completes successfully. Both clients and the view use these tools.
+Project the existing account result to username or a fully masked email
+placeholder, email verification when applicable, and a date-only creation date.
+Apply the same projection to text and interactive views before serialization.
+Normalize absent preferences using the existing enabled default. Describe
+delivery availability separately. The single-channel mutation returns the
+confirmed desired state after application success. Text clients and the view
+invoke the same operations.
 
 ## 5. Ports and external capabilities
 
-Reuse the existing public application operations and the IAM/OAuth boundary.
-The current `OAuthProvider.admit` returns an admitted account or a refusal.
-Propose a resource admission operation owned by that boundary. It takes the
-presented credential, configured resource, operation permission and request
-deadline. It returns one of the following decisions from a single effective
-evaluation per invocation.
+Enrich the existing IAM-owned resource admission boundary. Preserve the
+current `OAuthProvider.admit` contract for applicable callers by projecting
+from the same enriched evaluation. Pass the presented credential, the
+configured resource, the operation permission and the existing request
+deadline. Evaluate once per protected operation and distinguish these outcomes.
 
-- `admitted` returns only the account identity needed by the application.
-- `invalid_token` covers absent or unusable credentials, including expiration,
-  wrong audience, revoked grants and unusable client or account state.
-- `insufficient_scope` covers a usable credential with no effective permission
-  for the operation. A sanitized recovery hint is available only when the
-  authenticated client's current resource policy permits requesting it.
-- Technical failure propagates as a separate outcome. A timeout, unavailable
-  dependency or unexpected error fails closed without authorizing a call or
-  being recorded as a business denial.
+- Admitted actor returns only the account identity needed by the application.
+- Missing or unusable credential covers absence, expiry, wrong audience,
+  revoked grant or unusable client or account state.
+- Recoverable insufficient permission covers a usable credential that lacks
+  the effective permission and whose current client policy allows consent for
+  it. Return only the operation permission as a recovery hint.
+- Insufficient permission without recovery covers a usable credential for
+  which consent cannot make the required operation available.
+- Technical failure propagates separately. Timeouts, unavailable dependencies
+  and unexpected failures fail closed without an authorization decision or
+  a business-denial classification.
 
-Keep credential validity, client policy, grant lifetime and generations in
-IAM. Within the existing transaction and lock order, validate the token's
-resource and family, evaluate live IAM entitlements once and intersect them
-with token scope. Preserve the denial Audit policy and privacy projection with
-established actor attribution. The adapter receives no grant or token
-internals. The spike accesses provider internals to exercise this seam. The
-production boundary and its tests remain design work.
+Within the existing bounded shared transaction, verify credential provenance,
+resource and family and evaluate current client, grant and account authority.
+Intersect effective entitlement with the presented scope. IAM distinguishes an
+unusable credential or invalidated grant from a usable connection lacking an
+operation permission. Exercise both cases when the effective scope is empty.
+Preserve existing lock order, primary reads, deadline, denial Audit ownership,
+privacy projection and actor attribution. MCP receives the decision and minimal
+admitted actor. Keep credential artifacts, client policy, grant identifiers and
+generations inside IAM/OAuth. A preference read may expose an advisory write
+capability derived from the same IAM read for that response. A subsequent
+mutation requires fresh admission and never relies on that advisory value.
 
 ## 6. Adapters and composition
 
@@ -107,14 +116,17 @@ separate app, so it was evaluated as a helper and not used to replace the existi
 runtime. MCP dependencies and hosting configuration stay at the edge.
 [SDK Fastify guide](https://ts.sdk.modelcontextprotocol.io/v2/serving/fastify.html)
 
-Propose registering the MCP endpoint only for a valid issuer and explicitly
-enabled, approved resource configuration. Verify the resulting Nginx route
-precedence, public canonical URI and trusted-proxy behavior before activation.
-The loopback spike attaches no routes to the normal API startup.
+Compose the inbound adapter in the existing Fastify runtime when MCP is
+explicitly enabled and its issuer, canonical public URI, approved resource and
+client policy configuration validate. Disabled is the default. Invalid enabled
+configuration fails closed without mounting the adapter. Expose the static
+view and exact metadata routes only with that composition. Verify the resulting
+Nginx route precedence, trusted-proxy behavior, TLS and direct-origin isolation.
+The loopback spike attaches no routes to normal API startup.
 
 ## 7. Data and state
 
-Reuse IAM and Notifications storage. Prefer stateless Streamable HTTP with
+Reuse IAM and Notifications storage. Use stateless Streamable HTTP with
 request-local server and transport state. A connection identifier is never the
 account identity. Resolve effective entitlement per invocation. Serve the
 bundled static Apps resource without account data. The host holds its access
@@ -134,13 +146,13 @@ receives only the tool's approved projection.
 - Keep static negotiation, descriptors and HTML free of account data. A text
   client invokes the same tools without rendering the UI. The host obtains the
   Apps resource using its tool metadata and connects the sandboxed frame.
-- Advertise only the operation's permission in static descriptors and
-  challenges. The pre-registered client combines that permission with the
-  required scopes from its own approved resource policy. The issuer continues
-  enforcing the exact client policy during authorization. Never use the
-  resource's supported scope list as the requested scope list. With a known,
-  usable connection whose client policy excludes the permission, return a
-  denial without prompting for an unavailable extension.
+- Bootstrap a fresh connection with preference read only. Advertise the
+  individual operation permission in each tool descriptor and targeted upgrade
+  challenge. For extension, the pre-registered client combines the operation
+  permission with its required base and leaves unrelated optional permissions
+  unrequested. The issuer enforces the exact client policy. Resource metadata
+  advertises all supported scopes for discovery. If a usable connection's
+  client policy excludes the operation, deny without an upgrade prompt.
 - The initial pilot clients require the preference read permission and permit
   account read and preference write independently. A local write-only probe
   exercises a different registered policy. A consent extension can issue
@@ -175,15 +187,20 @@ preserve credential-safe route logging. Validate the tool name and argument
 schema, reject arbitrary account selectors, and use the admitted account only.
 Return minimized errors and outputs. Keep tokens, internal identifiers, raw
 email, authorization protocol artifacts and private API calls out of the view.
-Use an iframe CSP with an explicit host bridge and without direct network
-permissions.
+Serve a static bundled React view through the Apps host bridge. Apply an
+iframe CSP with no direct private network access, use existing accessibility
+and localization conventions, and keep credentials on the host side. A view
+without write permission shows read-only preferences. Its capability display
+is advisory. Re-admit every mutation, including stale controls in an open view.
 
 Treat model output, user-provided content and client instructions as untrusted.
 Annotations may guide a host's confirmation UI. They cannot attest the user's
 intent. The controlled view demonstrates an explicit click. Private host
-validation must establish that the conversation requires an explicit request and
-does not initiate autonomous writes. Escalate to the functional owner if a host
-cannot support that behavior or if per-operation proof becomes necessary.
+validation must cover an explicit single-channel request, recommendations
+without change, refusal and cancellation. Keep write activation disabled for
+a host unable to demonstrate that behavior. Escalate unsupported behavior to
+the functional owner, including any need for additional confirmation beyond
+the approved behavior.
 
 ## 12. Migration and compatibility
 
@@ -193,7 +210,20 @@ The run used MCP server and client SDK 2.4.0, Node transport 2.1.2, Apps 2.0.4,
 Inspector 2.17.0 and Fastify 5.12.8. SDK v2 and Apps 2.x worked together at
 runtime. Keep a protocol matrix for the exact client builds and the private
 deployment. Recheck compatibility after SDK, OAuth provider, browser or ingress
-upgrades.
+upgrades. Record the negotiated revision and deployed client build. Verify
+JSON POST behavior and handling of optional or unsupported GET and DELETE
+methods against each supported revision.
+
+D07 applies to the shared GET authorization endpoint. Under
+[RFC 6749 section 3.1 and verified erratum 5708](https://www.rfc-editor.org/rfc/inline-errata/rfc6749.html#section-3.1),
+ignore unsupported parameters, including repetitions, and omit single empty
+values. Continue refusing duplicate recognized parameters, including resource
+and PKCE, before provider dispatch. Preserve the exact callback, required
+inputs, code/S256, single resource, client and scope policy, session binding
+and consent. The [IAM security owner](../architecture/iam-security.md#delegated-authorization)
+records the effective rule. Review this shared change independently of the
+MCP adapter and leave token exchange and discovery outside its diff.
+
 [Apps SDK compatibility](https://apps.extensions.modelcontextprotocol.io/api/documents/migrate-to-v2.html)
 
 ## 13. Performance and operational limits
@@ -215,89 +245,80 @@ rotation and rollback, logging, retained data, failover and restore.
 | Invalid tool input                                  | Bounded parsing or SDK validation refusal                                                                                    | Sanitized input error                                                               |
 | Authorization or application dependency failure     | 503 at the HTTP boundary when the response is uncommitted. If dispatch has begun, return a sanitized temporary tool failure. | Temporary tool failure without a reauthorization prompt                             |
 
-Propose HTTP transport challenges as the production default and a fixed
-server-selected tool-result profile for the hosted pilot. Verify whether the
-host needs that profile for linking and scope extension before deciding whether
-to support it in production. The client cannot select or bypass the mapping
-with a request header. Both profiles use the same authoritative admission
-decision. The local suite exposes its HTTP diagnostic on a separate fixed route
-that the hosted pilot does not register. The pinned high-level SDK emits
-`_meta.securitySchemes`. Verify the top-level mirror and host linking behavior
-before freezing the contract.
+Use the standard HTTP challenge as the production reference. At initial linking,
+use a minimal bootstrap hint. At extension, advertise only the required
+operation scope for a recoverable case. Missing credentials need a connection
+challenge; invalid credentials can use `invalid_token`. Use one challenge in
+a response and suppress recovery for permanent policy refusal, invalid input
+and technical failure. A dependency failure after dispatch becomes a temporary
+tool failure only where the HTTP response can no longer express it.
+
+The hosted experiment selects either envelope in startup configuration on the
+same canonical route. No client-controlled mode and no dual challenges. Do not
+add a production compatibility exception until evidence identifies the exact
+host and boundary that need it. The raw pinned SDK response emits per-tool
+`_meta.securitySchemes` without a top-level mirror. The current OpenAI guide
+uses that nested field and documents tool-result linking. Confirm linking and
+incremental behavior on the target host with the actual descriptor before
+adding any variation.
 [OpenAI authentication guide](https://developers.openai.com/plugins/build/auth)
 
 ## 15. Validation strategy
 
 ### Executed feasibility
 
-The [standalone spike](../../scripts/spikes/mcp/README.md) exercises the real
-Fastify application, OAuth provider, PostgreSQL and Redis with a local TLS
-identity and synthetic accounts. The tests cover discovery, stateless
-Streamable HTTP, exact callback issuer/state, partial and denied consent,
-extension, refresh and effective revocation. They also cover wrong-audience and
-expired credentials, independent account and preference access, malformed
-arguments, and a real PostgreSQL lock timeout with fail-closed mapping.
+The [standalone test](../../scripts/spikes/mcp/feasibility.test.mts) exercises
+the real Fastify, OAuth, PostgreSQL and Redis composition over loopback TLS.
+Hosted observations come from the [recorded closeout](https://github.com/Oxelio/architecture-web/issues/214#issuecomment-7249684968)
+at `7a70a1ecbd1039c56061b6d27643685b6723e963`. Maintainer acceptance of that
+campaign records its disposition. The evidence below identifies its coverage.
 
-The pinned Inspector CLI listed tools and called a text tool with an already
-authorized public-client credential. Brave rendered the React resource via
-the official Apps bridge, showed read-only controls on a partial grant and
-confirmed an explicit change through the real tool. A text call observed the
-same persisted state. These checks cover parts of AC-01–AC-12.
+| Check and SF trace                                                               | Result  | Evidence and limit                                                                                                                                                                                                                                                                                                   |
+| -------------------------------------------------------------------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Shared OAuth query handling                                                      | PASS    | [Provider integration suite](../../apps/api/src/adapters/iam/oauth-provider.integration.spec.ts) reaches the existing browser/session binding path with repeated unsupported keys and rejects duplicate recognized keys, including empty and percent-encoded cases.                                                  |
+| Local HTTP and tool-result envelopes (AC-09, AC-10)                              | PASS    | Exact discovery and scoped 401/403 challenges, denial without recovery, dependency timeout without a challenge, and octet-stream 415.                                                                                                                                                                                |
+| Local minimal bootstrap and targeted extension (AC-01, AC-08, AC-09)             | PASS    | Browser bootstrap requests only preference read; consent shows no unrelated optional checkboxes. Separate partial grant and extension exercise read-only access and one optional permission at a time. Wire descriptors advertise only their own scopes.                                                             |
+| Local data, desired-state operation and views (AC-02–04, AC-06–12)               | PASS    | Account isolation, masked/date-only projection, preference defaults, repeat/readback, refresh and revocation. Controlled Chromium Apps rendering checks read-only state, explicit click and text readback, including safe refusal of a stale write after withdrawal.                                                 |
+| ChatGPT linking in the previous pilot (part of AC-01)                            | PASS    | Real consent and code exchange succeeded after the shared unknown-parameter fix; earlier preflight rejected `ui_locales`. The host requested all advertised permissions in the recorded run. Token rotation and successful MCP HTTP traffic were observed. The aggregate cannot identify a protected tool's outcome. |
+| ChatGPT minimal bootstrap in the previous pilot (AC-08)                          | FAIL    | Initial authorization requested all three advertised scopes. The new read-only startup is verified locally and awaits a fresh hosted connection test.                                                                                                                                                                |
+| Pinned Inspector CLI as second OAuth client (AC-13)                              | FAIL    | Pre-authorized text calls passed locally. Its executable rejects a configured HTTPS callback, while current IAM client policy requires HTTPS. The CLI cannot supply a compatible full OAuth journey under this profile.                                                                                              |
+| Hosted HTTP versus tool-result recovery and targeted scopes (AC-08–10)           | BLOCKED | Compare discovery/linking and mid-tool extension using fresh connections and an explicitly authorized synthetic ingress window.                                                                                                                                                                                      |
+| Hosted protected read, intent and Apps/stale experience (AC-01, AC-06, AC-10–13) | BLOCKED | Require a visible protected tool result and controlled readback of state. Exercise request versus recommendation, refusal/cancel, and read-only versus writable views.                                                                                                                                               |
+| Second compatible client with full OAuth (AC-13)                                 | BLOCKED | Qualify a client build with the exact pre-registered HTTPS callback and no secret, then exercise connect and protected invocation. Consider VS Code's documented pre-registration and HTTPS callback path.                                                                                                           |
+| Definitive policy, runtime and activation validation (including AC-05)           | NOT RUN | Verify mandatory notification and Audit policy under real composition, full error/privacy matrix, localization and accessibility, and the separate deployment and activation gates.                                                                                                                                  |
 
-### Documentation-based interoperability
-
-OpenAI documents predefined OAuth clients, S256, exact issuer identification,
-resource-bound requests and tool-level linking challenges. The SDK probe
-exercised the local issuer contract. Whether the maintainer's hosted ChatGPT
-configuration supports this exact public-client flow, callback, tool metadata
-and scope-upgrade UX remains to be verified.
-[OpenAI authentication guide](https://developers.openai.com/plugins/build/auth)
-
-### Hosted preflight findings
-
-The first bounded ChatGPT pilot reached protected-resource and issuer
-discovery. The browser authorization request supplied the registered public
-client, exact callback, protected resource, S256 challenge and all three
-advertised permissions. The existing IAM HTTP adapter rejected its additional
-`ui_locales` parameter before consent. A controlled replay isolated that field.
-The proposed correction ignores unrecognized and empty authorization query
-parameters before handing the existing profile to the provider. Duplicate
-parameters and invalid supported values remain errors.
-[RFC 6749 §3.1](https://www.rfc-editor.org/rfc/rfc6749.html#section-3.1)
-
-Traffic Inspector recorded three empty `POST /mcp` requests from the hosted
-client as `application/octet-stream`. Local tests reproduce the expected
-HTTP 415 response. A valid JSON initialization works, and the hosted client
-continued to discovery and authorization after the probes. Verify that the
-host sends valid JSON MCP requests after linking on the corrected candidate.
-The host also probed OpenID discovery and received HTTP 403 at the ingress.
-It proceeded using the published OAuth metadata. The pilot offers the OAuth
-authorization server metadata endpoint for this profile.
+Empty binary probes got HTTP 415 locally and at ingress. The prior hosted
+client continued using OAuth metadata and JSON. Keep content-type validation.
+An OpenID discovery probe received 403 at ingress while RFC 8414 discovery
+worked. The source of two prior aggregate JSON 400 responses was unobserved.
 
 ### Required human validation
 
-1. Follow the [isolated pilot guide](../../scripts/spikes/mcp/pilot.md). Require
-   explicit authorization before granting external reachability. Confirm ChatGPT can reach it and register the exact
-   callback and compatible predefined public-client configuration. Inspect
-   discovery, successful and refused callbacks, and authorization, exchange and
-   refresh resource parameters without retaining credentials.
-2. In ChatGPT and an additional compatible host, connect, choose partial access,
-   request an additional optional permission, decline and grant it on separate
-   journeys, refresh, and observe denial after withdrawal or revocation. Confirm
-   that account access and preference changes use the selected synthetic account.
-   Inspector's executed text test used an existing credential and does not
-   establish its interactive OAuth behavior.
-3. Confirm the hosted Apps iframe renders the permitted view. Test an explicit
-   text request and view action, a read-only conversation, denied and cancelled
-   confirmation, stale or withdrawn permission and a read-only iframe. Check
-   mandatory-notification and Audit semantics, safe failures, accessibility and
-   text-only parity. The controlled browser test does not establish AC-13. Take
-   an unsupported intent or confirmation behavior back to the functional owner.
-4. Verify ingress, provider behavior and the
-   [accepted Work #215 activation obligations](https://github.com/Oxelio/architecture-web/issues/215#issuecomment-7243785996)
-   before exposure of real accounts. These include representative concurrent
-   fan-out and lock waits, complementary independent-process race evidence,
-   OAuth-relevant triage of inherited dependencies and deployment validation.
+Use the [targeted experiment and evidence sheet](../../scripts/spikes/mcp/pilot.md#targeted-hosted-experiment).
+Begin with an HTTP-only pilot run and a new private ChatGPT connection. Test
+minimal linking, one confirmed protected read, and one targeted extension.
+Compare the same journey under the tool-result envelope when the HTTP path
+fails to link or extend, or when the two behaviors cannot yet be attributed.
+Record the actual challenge boundary and permissions, avoiding reused
+connections. Verify Apps parity and stale authorization plus the negative
+intent cases before supporting hosted write. Keep a second client's
+credentials and sessions separate. Record an observed failure if the host
+forces unrelated scopes, cannot use the approved OAuth profile or cannot
+support explicit intent. Escalate functional conflicts to the functional owner.
+
+Definitive validation expands this evidence to IAM admission compatibility and
+one evaluation, token lifecycle, isolation, consent and recovery, locks and
+timeouts, notification and Audit semantics, protocol negotiation, deployed
+proxy and request limits, and acceptance criteria AC-01–AC-13.
+
+Code integration, synthetic activation and real-account activation are separate
+checkpoints. Real-account activation also requires the
+[accepted Work #215 activation obligations](https://github.com/Oxelio/architecture-web/issues/215#issuecomment-7243785996).
+Measure representative concurrent fan-out and lock waits and gather
+complementary independent-process race evidence. Track inherited dependency
+remediation separately and triage OAuth-relevant dependencies before exposure.
+Verify real ingress, configuration, TLS, secrets, rollback, observability and
+failure recovery before activation. Synthetic feasibility supplies no waiver.
 
 ## 16. Technical alternatives and trade-offs
 
@@ -318,21 +339,29 @@ after an accepted design becomes effective.
 
 ## 18. Risks and unresolved technical decisions
 
-- Hosted ChatGPT private connection, metadata mirror, callback and incremental
-  scope behavior remain unverified. Do not add client registration mechanisms,
-  secrets or an identity protocol as a workaround without appropriate authority.
-- The proposed production classification contract, any production use of the
-  hosted challenge profile, and final masking presentation need review.
-- Host UI consent and explicit intent are usability and security obligations.
-  Platform approval and a valid bearer do not establish a natural-language
-  user's request for a particular change.
-- The shared runtime couples resource load to first-party availability. The
-  activation obligations in section 15 remain applicable.
+- Hosted linking worked previously with full consent. Minimal bootstrap,
+  per-operation recovery and the required production challenge boundary remain
+  unresolved. Keep the standard reference profile and require direct evidence
+  for a host-specific tool-result mapping or descriptor variation.
+- Host intent, refusals, cancellation, Apps parity, stale UI and the full second
+  OAuth client journey require executable host evidence. A working browser
+  fixture or static tool annotation cannot establish those results.
+- Review the enriched IAM contract, especially empty effective scope, Audit
+  attribution and technical failure, together with existing callers and the
+  shared OAuth correction. SDK-version behavior and shared-runtime contention
+  remain risks. Freeze supported revisions, ingress budgets and operational
+  requirements at the applicable design and activation checkpoints.
+- Keep the standalone spike, locked test dependencies, loopback guide and
+  replayable evidence available for this review. Its provider-artifact access,
+  seeded policies, experimental challenge selection, temporary HTTPS setup and
+  React bridge fixture are feasibility scaffolding. Replace the pertinent
+  evidence with production-facing tests as definitive implementation proceeds.
+  Reassess retaining the standalone harness at that time.
 
 ## 19. Task-planning inputs
 
-Sequence the accepted authorization seam, adapter and protected-resource
-discovery, public application projections, and Apps packaging and host
-validation. Track deployment and activation verification against the separate
-accepted risk disposition. Apply ADR-0013 and resolve hosted
-interoperability risks before Task Planning and formal Readiness.
+Sequence review of the standalone OAuth correction and the remaining hosted
+design evidence before formal Task Planning or Readiness. The eventual
+implementation dependencies are IAM admission, Fastify resource composition,
+tool contracts and static view integration. Review production activation
+obligations separately from integration and synthetic validation.
