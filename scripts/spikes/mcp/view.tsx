@@ -14,7 +14,7 @@ const preferences = z.object({
 const summary = z.object({
   identifier: z.string(),
   emailVerified: z.boolean().optional(),
-  createdAt: z.string(),
+  creationDate: z.iso.date(),
 });
 const bridge = new App({
   name: "Account preferences feasibility",
@@ -135,9 +135,7 @@ export function AccountView() {
           )}
           <p>
             Created{" "}
-            <time dateTime={account.createdAt}>
-              {account.createdAt.slice(0, 10)}
-            </time>
+            <time dateTime={account.creationDate}>{account.creationDate}</time>
           </p>
         </section>
       )}

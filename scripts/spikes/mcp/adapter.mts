@@ -217,7 +217,7 @@ function buildMcpServer(
       return {
         identifier: username ?? "••••@••••",
         ...(email && { emailVerified: isEmailVerified }),
-        createdAt,
+        creationDate: createdAt.slice(0, 10),
       };
     }),
   );
@@ -348,7 +348,13 @@ function createEndpointHandler(
 export async function mountProbe(
   fixture: Fixture,
   html: string,
-  { httpDiagnostic = false }: { httpDiagnostic?: boolean } = {},
+  {
+    challengeProfile = "tool-result",
+    httpDiagnostic = false,
+  }: {
+    challengeProfile?: "http" | "tool-result";
+    httpDiagnostic?: boolean;
+  } = {},
 ) {
   const { api, issuer, resource } = fixture;
   const host = new URL(issuer).host;
@@ -385,7 +391,12 @@ export async function mountProbe(
     app.post(
       "/mcp",
       routeOptions,
-      createEndpointHandler(fixture, metadata, html, false),
+      createEndpointHandler(
+        fixture,
+        metadata,
+        html,
+        challengeProfile === "http",
+      ),
     );
     // The local test exercises the HTTP envelope on a fixed diagnostic route.
     if (httpDiagnostic) {

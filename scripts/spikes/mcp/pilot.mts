@@ -17,6 +17,7 @@ export const pilotConfig = z.strictObject({
   listenPort: z.number().int().min(1024).max(65535),
   keyFile: z.string().min(1),
   certFile: z.string().min(1),
+  challengeProfile: z.enum(["http", "tool-result"]),
   clients: z
     .array(z.strictObject({ publicId: z.string().min(1), callback: httpsUrl }))
     .min(1),
@@ -133,7 +134,9 @@ async function main() {
       (release) => cleanup.push(release),
       config,
     );
-    await mountProbe(fixture, await buildView());
+    await mountProbe(fixture, await buildView(), {
+      challengeProfile: config.challengeProfile,
+    });
     await fixture.api.ready();
     await servePilotWeb(
       fixture,
@@ -142,7 +145,9 @@ async function main() {
     );
     process.once("SIGINT", () => void close());
     process.once("SIGTERM", () => void close());
-    console.log(`Synthetic pilot ${fixture.resource.uri} (loopback bind)`);
+    console.log(
+      `Synthetic pilot ${fixture.resource.uri} (${config.challengeProfile}, loopback bind)`,
+    );
   } catch {
     await close();
     process.exitCode = 1;

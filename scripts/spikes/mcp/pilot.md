@@ -2,9 +2,10 @@
 
 This pilot runs the real first-party Web, Fastify, IAM OAuth provider,
 PostgreSQL and Redis against disposable synthetic data. Its `/mcp` resource
-uses the spike's fixed tool-result challenge profile. The HTTP diagnostic
-route belongs to the local suite. The pilot starts on `127.0.0.1` and creates
-no external ingress.
+uses one authorization challenge profile selected at startup. The local test
+suite also compares the HTTP profile on a diagnostic route that the launcher
+never serves. The pilot binds `127.0.0.1`. External ingress requires separate
+authorization.
 
 ## Start on loopback
 
@@ -47,6 +48,7 @@ $pilotAccounts = @('mcp-pilot-alice', 'mcp-pilot-bob') | ForEach-Object {
   listenPort = 5445
   keyFile = (Join-Path $pilotRoot 'key.pem')
   certFile = (Join-Path $pilotRoot 'cert.pem')
+  challengeProfile = 'http'
   clients = $pilotClients
   accounts = @($pilotAccounts)
 } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $pilotRoot 'pilot.json')
@@ -61,6 +63,11 @@ the generated username and password from the private file. Two browser
 profiles keep issuer sessions separate. An operator can choose a single
 registered client for loopback smoke tests. The issuer grants no real account
 access or external notification delivery.
+
+`challengeProfile` accepts `http` or `tool-result`. Restart on a fresh database
+and use a new private host connection to change profiles. Keep the issuer,
+canonical MCP endpoint, client policy and descriptors the same for the
+comparison. The launcher never selects this setting from request data.
 
 ## Prepare hosted client access
 
@@ -84,11 +91,55 @@ preference-read scope `notifications.preferences.read`. For permission
 extension the host must combine the initial required scope with the advertised
 operation scope. Use a second compatible client in its own session with its
 own registered public ID and verified callback. MCP Inspector's authenticated
-text call is existing local evidence. Use its interactive client only if the
-tested build can use the registered HTTPS callback and predefined public
-client, or choose another compatible client. Record unavailable configuration,
-metadata handling or prompts as interoperability results.
+text call is existing local evidence. The pinned Inspector CLI rejects HTTPS
+callbacks before connecting. VS Code documents a pre-registered client ID and
+an HTTPS redirect option. Verify the actual callback emitted by the chosen
+build, public-client flow and PKCE S256, and the browser's return to the client.
+Record incompatible configuration, metadata handling or prompts as evidence.
 [OpenAI OAuth client and callback configuration](https://developers.openai.com/plugins/build/auth)
+· [VS Code OAuth configuration](https://code.visualstudio.com/api/extension-guides/ai/mcp)
+
+## Targeted hosted experiment
+
+Use the same exact candidate, endpoint and registered ChatGPT identity in both
+profiles. Record the client build, negotiated protocol revision, envelope,
+requested and granted public scopes, route/status and user-visible result. Use
+fresh synthetic database and host connection state between profiles. Begin with
+`http`. Attempt `tool-result` for a boundary where HTTP cannot link or extend,
+or where a comparison is needed to attribute the host behavior. Record JSON
+and no-challenge errors, duplicate prompts and retries. The host cannot select
+the profile.
+
+1. Connect with `notifications.preferences.read` as the only initial scope.
+   Confirm the authorization request, consent, issued scope and a visible
+   preference value. Check that the two optional operations remain denied.
+2. Request one optional operation explicitly. Compare HTTP status/header with
+   JSON-RPC tool error metadata. Verify that only required read and that
+   optional permission reach consent. Refuse once and verify read still works.
+   Repeat and grant the targeted permission. Check the second optional scope.
+3. With write permission, ask for a recommendation and read back unchanged
+   preferences. Request one single-channel change, then refuse and cancel on
+   separate attempts. Read back unchanged state after each. Request and confirm
+   once, then verify only that channel changed. Stop writes on incompatible
+   behavior and raise it to the functional owner.
+4. Render the actual host Apps view and compare it with text. Use an explicit
+   view action after granting write. Withdraw write with the rendered view
+   open, exercise the stale button, and verify refusal and unchanged state.
+   Reopen as read-only. Prior local tests supply refresh and revocation evidence.
+5. In a second compatible client, use a separate registration and complete
+   discovery, browser OAuth and a protected text read with a new connection.
+   Record browser return and exchange. A pre-authorized credential is useful
+   for a separate smoke test.
+
+Use PASS for an observed expected result, FAIL for an observed mismatch,
+BLOCKED for a prerequisite preventing execution, and NOT RUN for scenarios
+left outside the run. With prior authorization, restrict ingress to the
+maintainer's browser and verified host egress at the edge, using connection
+source addresses independent of forwarded headers. Preserve the canonical
+Host and verify TLS to Fastify. Limit request size and rate. Disable request
+capture and retain only sanitized route, status, public scopes and outcomes.
+Close ingress immediately on unexpected access, capture, account data,
+authorization looping or expiry of the authorized window.
 
 ## Manual walkthrough
 

@@ -20,7 +20,7 @@ import { build } from "esbuild";
 import { chromium } from "playwright-core";
 import { z } from "zod";
 
-import { mountProbe, viewUri } from "./adapter.mjs";
+import { mountProbe, toolPermissions, viewUri } from "./adapter.mjs";
 import {
   browserCoveragePath,
   browserInstrumentation,
@@ -82,6 +82,10 @@ await test(
     const resourceMetadata = await discovered.json();
     assert.equal(resourceMetadata.resource, resource.uri);
     assert.deepEqual(resourceMetadata.authorization_servers, [issuer]);
+    assert.deepEqual(
+      resourceMetadata.scopes_supported,
+      Object.values(permissions),
+    );
     const authorizationMetadata = await (
       await fetch(issuer + "/.well-known/oauth-authorization-server")
     ).json();
@@ -135,6 +139,10 @@ await test(
     assert.equal(challenge.status, 401);
     assert.match(
       challenge.headers.get("www-authenticate") ?? "",
+      /scope="notifications\.preferences\.read"/u,
+    );
+    assert.match(
+      challenge.headers.get("www-authenticate") ?? "",
       /resource_metadata="https:[^"]+\/\.well-known\/oauth-protected-resource\/mcp"/u,
     );
     const metadataUrl = extractResourceMetadataUrl(challenge);
@@ -175,6 +183,39 @@ await test(
     await emptyProbe.body?.cancel();
 
     const anonymous = await connection();
+    const rawDescriptors = await fetch(resource.uri, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    assert.equal(rawDescriptors.status, 200);
+    const wireTools = z
+      .object({
+        result: z.object({
+          tools: z.array(
+            z.looseObject({
+              name: z.string(),
+              _meta: z.record(z.string(), z.unknown()),
+            }),
+          ),
+        }),
+      })
+      .parse(await rawDescriptors.json()).result.tools;
+    for (const tool of wireTools) {
+      const scope = toolPermissions.get(tool.name);
+      assert(scope);
+      assert.deepEqual(tool._meta["securitySchemes"], [
+        { type: "oauth2", scopes: [scope] },
+      ]);
+      assert.equal(
+        tool["securitySchemes"],
+        undefined,
+        "Pinned SDK emits the nested mirror only",
+      );
+    }
     const descriptors = await anonymous.listTools();
     assert.deepEqual(
       descriptors.tools
@@ -234,6 +275,16 @@ await test(
       ["email", "slack", "sms"].map((channel) => ({ channel, enabled: true })),
     );
     assert.equal((await raw("get_my_account", grant.access_token)).status, 403);
+    const httpUpgrade = await raw(
+      "set_notification_preference",
+      grant.access_token,
+    );
+    assert.equal(httpUpgrade.status, 403);
+    assert.match(
+      httpUpgrade.headers.get("www-authenticate") ?? "",
+      /scope="notifications\.preferences\.write", error="insufficient_scope"/u,
+    );
+    assert.deepEqual(await httpUpgrade.json(), { error: "insufficient_scope" });
     const limited = await partial.callTool({
       name: "get_my_account",
       arguments: {},
@@ -291,12 +342,13 @@ await test(
       await allowed.callTool({ name: "get_my_account", arguments: {} }),
     );
     assert.deepEqual(Object.keys(summary).sort(), [
-      "createdAt",
+      "creationDate",
       "emailVerified",
       "identifier",
     ]);
     assert.equal(summary.identifier, "fixture-alice-" + suffix);
     assert.equal(summary.emailVerified, true);
+    assert(z.iso.date().safeParse(summary.creationDate).success);
     assert(!JSON.stringify(summary).includes(email));
     const foreignInput = await allowed.callTool({
       name: "get_my_account",
@@ -493,6 +545,26 @@ await test(
       },
     );
 
+    async function withdrawWrite() {
+      const grants = await module.iam.delegatedAuthorization.listGrants.execute(
+        {
+          accountId: alice.id,
+        },
+      );
+      assert(grants.success);
+      const target = grants.value.find(
+        ({ resourceId }) => resourceId === resource.id,
+      );
+      assert(target);
+      const withdrawal =
+        await module.iam.delegatedAuthorization.withdrawPermission.execute({
+          accountId: alice.id,
+          grantId: target.id,
+          permission: permissions.write,
+        });
+      assert(withdrawal.success && withdrawal.value);
+    }
+
     await t.test(
       "Chromium renders React through the official Apps bridge and sends only explicit changes",
       { skip: !browserPath },
@@ -586,6 +658,22 @@ await test(
           await writable.frame
             .getByText("fixture-alice-" + suffix, { exact: true })
             .waitFor();
+          await withdrawWrite();
+          await writable.frame
+            .getByRole("button", { name: "Disable email" })
+            .click();
+          await writable.frame
+            .getByText("Preference could not be changed")
+            .waitFor();
+          assert.equal(writable.changes(), 2);
+          const afterWithdrawal = safeResult(
+            await rotatedClient.callTool({
+              name: "get_notification_preferences",
+              arguments: {},
+            }),
+          );
+          assert.equal(afterWithdrawal.canChange, false);
+          assert.deepEqual(afterWithdrawal.preferences, persisted.preferences);
           if (browserCoveragePath)
             reports.push(
               ...(await readBrowserCoverage(
@@ -601,21 +689,7 @@ await test(
       },
     );
 
-    const grants = await module.iam.delegatedAuthorization.listGrants.execute({
-      accountId: alice.id,
-    });
-    assert(grants.success);
-    const target = grants.value.find(
-      ({ resourceId }) => resourceId === resource.id,
-    );
-    assert(target);
-    const withdrawal =
-      await module.iam.delegatedAuthorization.withdrawPermission.execute({
-        accountId: alice.id,
-        grantId: target.id,
-        permission: permissions.write,
-      });
-    assert(withdrawal.success && withdrawal.value);
+    if (!browserPath) await withdrawWrite();
     const withdrawn = await raw(
       "set_notification_preference",
       rotated.access_token,
@@ -673,7 +747,7 @@ await test(
     );
 
     await t.test(
-      "pilot serves the first-party login and consent pages without exposing account creation",
+      "pilot bootstraps only preference read through real browser login and consent",
       { skip: !browserPath },
       async () => {
         const password = randomBytes(32).toString("base64url") + "-Aa8!";
@@ -682,6 +756,7 @@ await test(
           listenPort: Number(new URL(issuer).port),
           keyFile: "unused-by-this-smoke-test",
           certFile: fixture.certFile,
+          challengeProfile: "tool-result",
           clients: [{ publicId: clientId, callback: redirectUri }],
           accounts: ["mcp-pilot-alice", "mcp-pilot-bob"].map((username) => ({
             username,
@@ -690,6 +765,15 @@ await test(
         });
         assert(
           !pilotConfig.safeParse({ ...config, issuer: "http://example.test" })
+            .success,
+        );
+        assert.equal(
+          pilotConfig.parse({ ...config, challengeProfile: "http" })
+            .challengeProfile,
+          "http",
+        );
+        assert(
+          !pilotConfig.safeParse({ ...config, challengeProfile: "auto" })
             .success,
         );
         server.off("request", api.routing);
@@ -717,7 +801,7 @@ await test(
             clientInformation,
             redirectUrl: redirectUri,
             resource: resource.uri,
-            scope: [permissions.read, permissions.write].join(" "),
+            scope: permissions.read,
             state,
           },
         );
@@ -749,8 +833,8 @@ await test(
           await allow.waitFor();
           assert.equal(
             await page.getByRole("checkbox").count(),
-            1,
-            "The requested write permission is optional",
+            0,
+            "No unrelated optional permission is presented",
           );
           await allow.click();
           await page.getByText("Synthetic callback").waitFor();
