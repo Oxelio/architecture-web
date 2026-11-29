@@ -49,7 +49,7 @@ export function presentedBearer(header: string | undefined) {
     return undefined;
   }
   // An empty artifact is unusable. Keep malformed header contents outside IAM.
-  return /^Bearer +([A-Za-z0-9._~+/-]+=*)$/iu.exec(header)?.[1] ?? "";
+  return /^Bearer +([a-z0-9._~+/-]+=*)$/i.exec(header)?.[1] ?? "";
 }
 
 export type McpAdmittedActor = Extract<

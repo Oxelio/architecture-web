@@ -1,4 +1,5 @@
-import { request as httpRequest } from "node:http";
+import { once } from "node:events";
+import { type IncomingHttpHeaders, request as httpRequest } from "node:http";
 import { Writable } from "node:stream";
 
 import { DelegatedAdmissionErrors } from "@architecture/iam/application";
@@ -483,4 +484,198 @@ describe("MCP Streamable HTTP", () => {
     expect(admit).toHaveBeenCalledOnce();
     expect(execute).not.toHaveBeenCalled();
   });
+
+  it("rejects modern and legacy routing mismatches before admission or dispatch", async () => {
+    const { app, post, admit, execute, logs } = await fixture();
+    const version = "2026-07-28";
+    const name = "get_my_account";
+    const headers = {
+      ...bearer,
+      "mcp-method": "tools/call",
+      "mcp-name": name,
+      "mcp-protocol-version": version,
+    };
+    const _meta = {
+      [PROTOCOL_VERSION_META_KEY]: version,
+      [CLIENT_INFO_META_KEY]: initialized.clientInfo,
+      [CLIENT_CAPABILITIES_META_KEY]: {},
+    };
+    for (const invalid of [
+      { "mcp-method": "private-canary" },
+      { "mcp-name": "private-canary" },
+      { "mcp-protocol-version": "2025-11-25" },
+    ]) {
+      const result = await post(
+        "tools/call",
+        { name, _meta },
+        { ...headers, ...invalid },
+      );
+      expect(result.statusCode).toBe(400);
+      expect(result.headers["www-authenticate"]).toBeUndefined();
+      expect(result.body).not.toContain("private-canary");
+    }
+    const missingName = await post(
+      "tools/call",
+      { name, _meta },
+      {
+        ...bearer,
+        "mcp-protocol-version": version,
+        "mcp-method": "tools/call",
+      },
+    );
+    expect(missingName.statusCode).toBe(400);
+    const address = await app.listen({ host: "127.0.0.1", port: 0 });
+    const duplicates = await new Promise<{
+      status: number | undefined;
+      headers: IncomingHttpHeaders;
+    }>((resolve, reject) => {
+      const req = httpRequest(
+        address + mcpPath,
+        {
+          method: "POST",
+          headers: {
+            ...transportHeaders,
+            ...headers,
+            "mcp-name": [name, name],
+          },
+        },
+        (response) => {
+          response.resume();
+          resolve({ status: response.statusCode, headers: response.headers });
+        },
+      );
+      req.once("error", reject);
+      req.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name, _meta },
+        }),
+      );
+    });
+    expect(duplicates.status).toBe(400);
+    expect(duplicates.headers["www-authenticate"]).toBeUndefined();
+    expect(
+      (
+        await post(
+          "tools/call",
+          { name },
+          { ...bearer, "mcp-name": "set_notification_preference" },
+        )
+      ).statusCode,
+    ).toBe(400);
+    expect(admit).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+    expect(logs.join("")).not.toContain("private-canary");
+  });
+
+  it("refuses a result that finishes after the request deadline", async () => {
+    const { post, execute, admit, logs } = await fixture(150);
+    const delayed =
+      Promise.withResolvers<Awaited<ReturnType<McpTool["execute"]>>>();
+    let signal: AbortSignal | undefined;
+    execute.mockImplementationOnce((_actor, _args, context) => {
+      signal = context.signal;
+      return delayed.promise;
+    });
+    const version = "2026-07-28";
+    const name = "set_notification_preference";
+    const result = await post(
+      "tools/call",
+      {
+        name,
+        _meta: {
+          [PROTOCOL_VERSION_META_KEY]: version,
+          [CLIENT_INFO_META_KEY]: initialized.clientInfo,
+          [CLIENT_CAPABILITIES_META_KEY]: {},
+        },
+      },
+      {
+        ...bearer,
+        "mcp-method": "tools/call",
+        "mcp-name": name,
+        "mcp-protocol-version": version,
+      },
+    );
+    expect(result.statusCode).toBe(503);
+    expect(result.json()).toMatchObject({ id: 1, error: { code: -32603 } });
+    expect(result.headers["www-authenticate"]).toBeUndefined();
+    expect(signal?.aborted).toBe(true);
+    delayed.resolve({
+      content: [{ type: "text", text: "late-result-canary" }],
+    });
+    await delayed.promise;
+    expect(result.body + logs.join("")).not.toContain("late-result-canary");
+    expect(admit).toHaveBeenCalledOnce();
+    expect(execute).toHaveBeenCalledOnce();
+  });
+
+  it.each(["admission", "application"] as const)(
+    "does not write a late result after a real socket disconnect during %s",
+    async (phase) => {
+      const { app, admit, execute, logs } = await fixture();
+      const started = Promise.withResolvers<undefined>();
+      const pendingAdmission =
+        Promise.withResolvers<Awaited<ReturnType<McpAdmit>>>();
+      const pendingOperation =
+        Promise.withResolvers<Awaited<ReturnType<McpTool["execute"]>>>();
+      let signal: AbortSignal | undefined;
+      if (phase === "admission") {
+        admit.mockImplementationOnce(() => {
+          started.resolve(undefined);
+          return pendingAdmission.promise;
+        });
+      } else {
+        execute.mockImplementationOnce((_actor, _args, context) => {
+          signal = context.signal;
+          started.resolve(undefined);
+          return pendingOperation.promise;
+        });
+      }
+      const closed = Promise.withResolvers<undefined>();
+      app.server.once("connection", (socket) =>
+        socket.once("close", () => closed.resolve(undefined)),
+      );
+      const address = await app.listen({ host: "127.0.0.1", port: 0 });
+      const req = httpRequest(address + mcpPath, {
+        method: "POST",
+        headers: { ...transportHeaders, ...bearer },
+      });
+      let body = "";
+      req.on("response", (res) => {
+        res.setEncoding("utf8").on("data", (text: string) => {
+          body += text;
+        });
+        res.on("error", () => undefined);
+      });
+      req.on("error", () => undefined);
+      const disconnected = once(req, "close").catch(() => undefined);
+      req.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "set_notification_preference" },
+        }),
+      );
+      try {
+        await started.promise;
+        req.destroy();
+        await Promise.all([closed.promise, disconnected]);
+        expect(signal?.aborted).toBe(phase === "admission" ? undefined : true);
+      } finally {
+        req.destroy();
+        pendingAdmission.resolve(success);
+        pendingOperation.resolve({
+          content: [{ type: "text", text: "late-result-canary" }],
+        });
+      }
+      await Promise.all([pendingAdmission.promise, pendingOperation.promise]);
+      expect(admit).toHaveBeenCalledOnce();
+      expect(execute).toHaveBeenCalledTimes(phase === "admission" ? 0 : 1);
+      expect(body + logs.join("")).not.toContain("late-result-canary");
+      expect(logs.join("")).not.toContain("Reply was already sent");
+    },
+  );
 });

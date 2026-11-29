@@ -19,6 +19,7 @@ import {
   SessionEntity,
   UserIdentifierValueObject,
 } from "@architecture/iam/domain";
+import { NodemailerEmailSenderAdapter } from "@architecture/iam-email-nodemailer";
 import {
   type IamDatabase,
   KyselyAccountDeletionAdapter,
@@ -30,6 +31,14 @@ import {
   KyselyOutboxWriterAdapter,
   type MessagingDatabase,
 } from "@architecture/messaging-persistence-kysely";
+import {
+  GetNotificationPreferencesUseCase,
+  UpdateNotificationPreferenceUseCase,
+} from "@architecture/notifications/application";
+import {
+  KyselyNotificationPreferenceRepositoryAdapter,
+  type NotificationDatabase,
+} from "@architecture/notifications-persistence-kysely";
 import fastify, {
   type FastifyInstance,
   type FastifyPluginCallback,
@@ -43,8 +52,11 @@ import { z } from "zod";
 
 import { buildMcpRoutes } from "#adapters/mcp/mcp.routes";
 import { createMcpResource } from "#adapters/mcp/mcp-resource";
+import { buildMcpTools } from "#adapters/mcp/mcp-tools";
 import { authPlugin } from "#app/auth";
 import { getAllMigrations } from "#app/scripts/migrations.provider";
+import type { AppDatabase } from "#composition-root/database.module";
+import { buildIamModule } from "#composition-root/iam.module";
 import { loadMcpOptions, mcpPath } from "#config/mcp.config";
 import type { OAuthOptions } from "#config/oauth.config";
 
@@ -73,7 +85,7 @@ describe.skipIf(!databaseUrl || !redisUrl)(
   () => {
     const name = `iam_refactor_test_oauth_${randomUUID().replaceAll("-", "")}`;
     let admin: Pool;
-    let db: Kysely<IamDatabase & MessagingDatabase>;
+    let db: Kysely<AppDatabase>;
     let redis: Redis;
     let sessions: RedisSessionAdapter;
     let store: KyselyDelegatedAuthorizationAdapter;
@@ -579,7 +591,7 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       });
     }
 
-    it("uses real IAM admission for protected MCP calls before and after OAuth revocation", async () => {
+    it("projects and mutates only the admitted account through OAuth and persisted MCP tools", async () => {
       const publicIssuer = "https://mcp.example.test";
       const mcp = createMcpResource(publicIssuer + mcpPath);
       const oauthOptions = { ...keys, issuer: publicIssuer, trustProxy: true };
@@ -594,60 +606,101 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       if (!options) {
         throw new Error("Expected test MCP configuration");
       }
-      const execute = vi.fn().mockResolvedValue({
-        content: [{ type: "text", text: "Synthetic result" }],
+      const { iam } = await buildIamModule(
+        db,
+        redis,
+        new NodemailerEmailSenderAdapter(
+          "localhost",
+          1025,
+          "",
+          "",
+          "test@example.test",
+          "http://localhost/verify",
+        ),
+        new KyselyOutboxWriterAdapter(
+          db.$pickTables<keyof MessagingDatabase>(),
+        ),
+        { exportFor: vi.fn() },
+        { accept: vi.fn() },
+        {
+          encryptionKey: "mcp-integration-test-key",
+          recoveryUrl: "http://localhost/recovery",
+          deletionCancellationUrl: "http://localhost/cancellation",
+        },
+      );
+      const preferences = new KyselyNotificationPreferenceRepositoryAdapter(
+        db.$pickTables<keyof NotificationDatabase>(),
+      );
+      const tools = buildMcpTools(iam.accounts.getCurrentAccount, {
+        getPreferences: new GetNotificationPreferencesUseCase(preferences),
+        updatePreference: new UpdateNotificationPreferenceUseCase(preferences),
       });
       const server = await start(oauthOptions, [mcp], (oauth) =>
-        buildMcpRoutes(options, oauth.admitResource, oauthRequestBudget, [
-          {
-            name: "get_notification_preferences",
-            description: "Synthetic read",
-            inputSchema: z.strictObject({}),
-            execute,
-          },
-          {
-            name: "get_my_account",
-            description: "Synthetic optional read",
-            inputSchema: z.strictObject({}),
-            execute,
-          },
-        ]),
+        buildMcpRoutes(options, oauth.admitResource, oauthRequestBudget, tools),
       );
       const read = "notifications.preferences.read";
-      const optional = "account.read";
-      const { accountId, client, sid } = await fixture(
-        [read],
-        [optional],
-        mcp.id,
-      );
-      const publicId = client.state.publicId;
-      const user = browser(sid.value, server);
-      const code = await approve(
-        user,
-        await prompt(
-          publicId,
+      const accountRead = "account.read";
+      const write = "notifications.preferences.write";
+      const available = [read, accountRead, write];
+      const alice = await fixture([read], [accountRead, write], mcp.id);
+      const bob = await fixture([read], [accountRead, write], mcp.id);
+      const date = new Date("2026-11-29T12:34:56.000Z");
+      const email = "synthetic-alice-private@example.test";
+      await db
+        .updateTable("iam_users")
+        .set({ created_at: date })
+        .where("id", "=", alice.accountId)
+        .execute();
+      await db
+        .insertInto("iam_login_identities")
+        .values({
+          id: randomUUID(),
+          user_id: alice.accountId,
+          kind: "email",
+          normalized_value: email,
+          verification_status: "verified",
+          verified_at: date,
+          created_at: date,
+          updated_at: date,
+        })
+        .execute();
+
+      async function issue(
+        owner: typeof alice,
+        requested: string[],
+        selected: string[],
+      ) {
+        const publicId = owner.client.state.publicId;
+        const user = browser(owner.sid.value, server);
+        const code = await approve(
           user,
-          authorization(publicId, mcp.uri, `${read} ${optional}`),
-        ),
-        [read],
-      );
-      const issued = await tokens(
-        await token(
-          {
-            resource: mcp.uri,
-            client_id: publicId,
-            grant_type: "authorization_code",
-            code,
-            code_verifier: verifier,
-            redirect_uri: redirect,
-          },
-          server.address,
-          publicIssuer,
-        ),
-      );
-      expect(issued.scope).toBe(read);
-      record.mockClear();
-      const call = (name: string) =>
+          await prompt(
+            publicId,
+            user,
+            authorization(publicId, mcp.uri, requested.join(" ")),
+          ),
+          selected,
+        );
+        return tokens(
+          await token(
+            {
+              resource: mcp.uri,
+              client_id: publicId,
+              grant_type: "authorization_code",
+              code,
+              code_verifier: verifier,
+              redirect_uri: redirect,
+            },
+            server.address,
+            publicIssuer,
+          ),
+        );
+      }
+      const partial = await issue(alice, available, [read]);
+      const bobWithWrite = await issue(bob, [read, write], [read, write]);
+      expect(partial.scope).toBe(read);
+      expect(bobWithWrite.scope.split(" ").sort()).toEqual([read, write]);
+      const call = (credential: string, name: string, args?: unknown) =>
         server.app.inject({
           method: "POST",
           url: mcpPath,
@@ -656,22 +709,42 @@ describe.skipIf(!databaseUrl || !redisUrl)(
             ...forwardedTls(publicIssuer),
             "content-type": "application/json",
             accept: "application/json, text/event-stream",
-            authorization: `Bearer ${issued.access_token}`,
+            authorization: `Bearer ${credential}`,
           },
           payload: {
             jsonrpc: "2.0",
             id: 1,
             method: "tools/call",
-            params: { name },
+            params: { name, arguments: args },
           },
         });
-      expect((await call("get_notification_preferences")).statusCode).toBe(200);
-      expect(execute).toHaveBeenCalledExactlyOnceWith(
-        { accountId, advisoryPermissionGranted: false },
-        {},
-        { deadline: expect.any(Number), signal: expect.any(AbortSignal) },
-      );
-      const denied = await call("get_my_account");
+      const readTool = "get_notification_preferences";
+      const writeTool = "set_notification_preference";
+      const readView = (response: { statusCode: number; body: string }) => {
+        expect(response.statusCode).toBe(200);
+        return z
+          .object({
+            result: z.object({
+              structuredContent: z.record(z.string(), z.unknown()),
+            }),
+          })
+          .parse(
+            JSON.parse(
+              /^data: (\{.*\})$/mu.exec(response.body)?.[1] ?? response.body,
+            ),
+          ).result.structuredContent;
+      };
+      const defaults = [
+        { channel: "email", enabled: true },
+        { channel: "slack", enabled: true },
+        { channel: "sms", enabled: true },
+      ];
+      expect(readView(await call(partial.access_token, readTool))).toEqual({
+        canChange: false,
+        preferences: defaults,
+      });
+      record.mockClear();
+      const denied = await call(partial.access_token, "get_my_account");
       expect(denied.statusCode).toBe(403);
       expect(denied.headers["www-authenticate"]).toContain(
         'error="insufficient_scope", scope="account.read"',
@@ -679,18 +752,84 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       expect(record).toHaveBeenCalledExactlyOnceWith(
         "iam.delegated-authorization-denied",
         "denied",
-        { actorType: "user", actorId: accountId, subjectId: accountId },
+        {
+          actorType: "user",
+          actorId: alice.accountId,
+          subjectId: alice.accountId,
+        },
         { reason: "resource_admission_denied" },
       );
-      await store.write(accountId, (writer) =>
-        writer.revokeAccountGrants(accountId),
+      const desired = { channel: "email", enabled: false };
+      const deniedWrite = await call(partial.access_token, writeTool, desired);
+      expect(deniedWrite.statusCode).toBe(403);
+      expect(deniedWrite.headers["www-authenticate"]).toContain(
+        `scope="${write}"`,
       );
-      const revoked = await call("get_notification_preferences");
+      expect(await preferences.listForRecipient(alice.accountId)).toEqual([]);
+      const extended = await issue(
+        alice,
+        [read, accountRead],
+        [read, accountRead],
+      );
+      expect(extended.scope.split(" ").sort()).toEqual([accountRead, read]);
+      const summary = await call(extended.access_token, "get_my_account");
+      expect(readView(summary)).toEqual({
+        identifier: "••••@••••",
+        emailVerified: true,
+        creationDate: "2026-11-29",
+      });
+      for (const sensitive of [
+        email,
+        alice.accountId,
+        date.toISOString(),
+        extended.access_token,
+      ]) {
+        expect(summary.body).not.toContain(sensitive);
+      }
+      expect(
+        (await call(extended.access_token, writeTool, desired)).statusCode,
+      ).toBe(403);
+      expect(
+        (await call(bobWithWrite.access_token, "get_my_account")).statusCode,
+      ).toBe(403);
+      record.mockClear();
+      const bobRead = await call(bobWithWrite.access_token, readTool);
+      expect(readView(bobRead)).toEqual({
+        canChange: true,
+        preferences: defaults,
+      });
+      expect(bobRead.body).toContain("Mandatory security notifications");
+      const changed = await call(bobWithWrite.access_token, writeTool, desired);
+      expect(readView(changed)).toEqual(desired);
+      const saved = await preferences.find(bob.accountId, "email");
+      expect(saved?.enabled).toBe(false);
+      expect(
+        readView(await call(bobWithWrite.access_token, writeTool, desired)),
+      ).toEqual(desired);
+      expect(await preferences.find(bob.accountId, "email")).toEqual(saved);
+      expect(readView(await call(bobWithWrite.access_token, readTool))).toEqual(
+        {
+          canChange: true,
+          preferences: [desired, ...defaults.slice(1)],
+        },
+      );
+      expect(readView(await call(extended.access_token, readTool))).toEqual({
+        canChange: false,
+        preferences: defaults,
+      });
+      expect(record).not.toHaveBeenCalled();
+      await store.write(bob.accountId, (writer) =>
+        writer.revokeAccountGrants(bob.accountId),
+      );
+      const revoked = await call(bobWithWrite.access_token, writeTool, {
+        ...desired,
+        enabled: true,
+      });
       expect(revoked.statusCode).toBe(401);
       expect(revoked.headers["www-authenticate"]).toContain(
         `error="invalid_token", scope="${read}"`,
       );
-      expect(execute).toHaveBeenCalledOnce();
+      expect(await preferences.find(bob.accountId, "email")).toEqual(saved);
     });
 
     it("classifies real OAuth admissions, evaluates legacy callers once and records only safe denial evidence", async () => {

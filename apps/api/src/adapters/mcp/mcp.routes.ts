@@ -8,6 +8,7 @@ import {
   McpServer,
   parseJSONRPCMessage,
   type RequestId,
+  type ToolAnnotations,
 } from "@modelcontextprotocol/server";
 import type {
   FastifyPluginCallback,
@@ -39,6 +40,7 @@ const transportHeaders = [
   "mcp-method",
   "mcp-name",
 ] as const;
+const routingHeaders = ["mcp-protocol-version", "mcp-method", "mcp-name"];
 const toolCall = z.object({
   name: z.string(),
   arguments: z.record(z.string(), z.unknown()).optional(),
@@ -47,6 +49,7 @@ const toolCall = z.object({
 export interface McpTool {
   readonly name: McpToolName;
   readonly description: string;
+  readonly annotations?: ToolAnnotations;
   readonly inputSchema: z.ZodType<Record<string, unknown>>;
   execute(
     actor: McpAdmittedActor,
@@ -58,6 +61,8 @@ export interface McpTool {
 interface RequestContext {
   readonly deadline: number;
   readonly signal: AbortSignal;
+  id?: RequestId;
+  streaming?: true;
 }
 interface ToolInvocation {
   readonly tool: McpTool;
@@ -134,11 +139,11 @@ function bindDeadline(
   // Tie cancellation to the response, which may still be awaiting admission.
   const timer = setTimeout(() => {
     controller.abort();
-    if (reply.raw.headersSent) {
+    if (reply.raw.headersSent || request.mcpContext.streaming) {
       reply.raw.destroy();
-    } else {
+    } else if (!reply.sent && !reply.raw.destroyed) {
       reply.header("Connection", "close");
-      technicalFailure(request, reply, undefined);
+      technicalFailure(request, reply, undefined, request.mcpContext.id);
     }
   }, budget).unref();
   reply.raw.once("close", () => {
@@ -201,6 +206,7 @@ function createProtocolServer(
       {
         description: tool.description,
         inputSchema: tool.inputSchema,
+        ...(tool.annotations && { annotations: tool.annotations }),
         _meta: { securitySchemes: [{ type: "oauth2", scopes: [permission] }] },
       },
       () => {
@@ -219,11 +225,23 @@ async function serveProtocol(
   reply: FastifyReply,
   options: McpOptions,
   tools: ReadonlyMap<McpToolName, McpTool>,
-  invocation: ToolInvocation | undefined,
-  id: RequestId | null = null,
+  authorize?: () => Promise<ToolInvocation | undefined>,
 ) {
+  const { signal, id } = request.mcpContext;
   const handler = createMcpHandler(
-    () => createProtocolServer(tools, invocation),
+    async ({ era }) => {
+      signal.throwIfAborted();
+      if (era === "legacy" && !legacyHeadersAgree(request)) {
+        invalidInput(reply, id);
+        throw new Error("Inconsistent MCP routing headers");
+      }
+      // Standard modern routing headers have already been cross-checked by the SDK.
+      const invocation = await authorize?.();
+      if (reply.sent || signal.aborted || reply.raw.destroyed) {
+        throw new Error("MCP request ended before dispatch");
+      }
+      return createProtocolServer(tools, invocation);
+    },
     { maxRequestBodySize: bodyLimit, keepAliveMs: 0, onerror: () => undefined },
   );
   const closeHandler = () => void handler.close();
@@ -231,7 +249,7 @@ async function serveProtocol(
   const response = await handler.fetch(sdkRequest(request, options), {
     parsedBody: request.body,
   });
-  if (reply.sent) {
+  if (reply.sent || signal.aborted || reply.raw.destroyed) {
     await response.body?.cancel();
     return reply;
   }
@@ -249,7 +267,23 @@ async function serveProtocol(
   if (contentType) {
     reply.type(contentType);
   }
+  if (response.body) {
+    request.mcpContext.streaming = true;
+  }
   return reply.code(response.status).send(response.body ?? undefined);
+}
+
+function legacyHeadersAgree(request: FastifyRequest) {
+  const message = prepareMessage(request.body);
+  const method = request.headers["mcp-method"];
+  const name = request.headers["mcp-name"];
+  return (
+    message &&
+    (isJSONRPCRequest(message) || isJSONRPCNotification(message)) &&
+    (method === undefined || method === message.method) &&
+    (name === undefined ||
+      (message.method === "tools/call" && name === message.params?.["name"]))
+  );
 }
 
 function prepareMessage(body: unknown) {
@@ -263,14 +297,37 @@ function prepareMessage(body: unknown) {
 function prepareTool(
   params: unknown,
   tools: ReadonlyMap<McpToolName, McpTool>,
+  reply: FastifyReply,
+  id: RequestId,
 ): PreparedTool | undefined {
   const parsed = toolCall.safeParse(params);
-  if (!parsed.success || !Object.hasOwn(mcpToolPolicy, parsed.data.name)) {
-    return undefined;
+  if (parsed.success && Object.hasOwn(mcpToolPolicy, parsed.data.name)) {
+    const tool = tools.get(parsed.data.name as McpToolName);
+    if (tool) {
+      const args = tool.inputSchema.safeParse(parsed.data.arguments ?? {});
+      if (args.success) {
+        return { tool, args: args.data };
+      }
+      if (
+        tool.name === "set_notification_preference" &&
+        args.error.issues.some(
+          ({ code, path }) => code === "invalid_value" && path[0] === "channel",
+        )
+      ) {
+        failure(reply, 400, -32602, "Unsupported notification channel", id);
+        return undefined;
+      }
+    }
   }
-  const tool = tools.get(parsed.data.name as McpToolName);
-  const args = tool?.inputSchema.safeParse(parsed.data.arguments ?? {});
-  return tool && args?.success ? { tool, args: args.data } : undefined;
+  invalidInput(reply, id);
+  return undefined;
+}
+
+function checkDeadline({ signal, deadline }: RequestContext) {
+  signal.throwIfAborted();
+  if (performance.now() >= deadline) {
+    throw new Error("MCP deadline elapsed");
+  }
 }
 
 function createInvocation(
@@ -281,15 +338,13 @@ function createInvocation(
   { accountId, advisoryPermissionGranted }: McpAdmittedActor,
 ): ToolInvocation {
   const context = request.mcpContext;
+  const { deadline, signal } = context;
   return {
     tool,
     run: async () => {
       try {
-        context.signal.throwIfAborted();
-        if (performance.now() >= context.deadline) {
-          throw new Error("MCP deadline elapsed");
-        }
-        return await tool.execute(
+        checkDeadline(context);
+        const result = await tool.execute(
           {
             accountId,
             ...(advisoryPermissionGranted !== undefined && {
@@ -297,11 +352,20 @@ function createInvocation(
             }),
           },
           args,
-          context,
+          { deadline, signal },
         );
+        checkDeadline(context);
+        return result;
       } catch (error) {
-        if (!reply.sent && !reply.raw.headersSent) {
-          technicalFailure(request, reply, error, id);
+        if (!signal.aborted && !reply.raw.destroyed) {
+          if (!context.streaming && !reply.sent && !reply.raw.headersSent) {
+            technicalFailure(request, reply, error, id);
+          } else {
+            request.log.error(
+              { errorCategory: "mcp.tool_failure" },
+              "MCP stream operation failed",
+            );
+          }
         }
         return {
           isError: true,
@@ -314,7 +378,7 @@ function createInvocation(
   };
 }
 
-async function admitRequest(
+async function authorizeInvocation(
   request: FastifyRequest,
   reply: FastifyReply,
   options: McpOptions,
@@ -327,7 +391,7 @@ async function admitRequest(
     : { permission: mcpBootstrapPermission };
   const { deadline, signal } = request.mcpContext;
   const authorization = request.raw.headersDistinct?.["authorization"];
-  const admission = await admit({
+  const input = {
     token:
       authorization && authorization.length > 1
         ? ""
@@ -335,8 +399,37 @@ async function admitRequest(
     resourceId: mcpResourceId,
     deadline,
     ...policy,
-  });
-  if (reply.sent || signal.aborted) {
+  };
+  try {
+    const admission = await admit(input);
+    return acceptAdmission(
+      request,
+      reply,
+      options,
+      id,
+      prepared,
+      policy.permission,
+      admission,
+    );
+  } catch (error) {
+    if (!reply.sent && !signal.aborted && !reply.raw.destroyed) {
+      technicalFailure(request, reply, error, id);
+    }
+    return undefined;
+  }
+}
+
+function acceptAdmission(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  options: McpOptions,
+  id: RequestId,
+  prepared: PreparedTool | undefined,
+  permission: string,
+  admission: Awaited<ReturnType<McpAdmit>>,
+) {
+  const { deadline, signal } = request.mcpContext;
+  if (reply.sent || signal.aborted || reply.raw.destroyed) {
     return undefined;
   }
   if (performance.now() >= deadline) {
@@ -346,7 +439,7 @@ async function admitRequest(
   if (!admission.success) {
     const { status, challenge } = admissionFailure(
       options.issuer,
-      policy.permission,
+      permission,
       admission.error,
     );
     if (challenge) {
@@ -361,10 +454,12 @@ async function admitRequest(
     );
     return undefined;
   }
-  return admission.value;
+  return (
+    prepared && createInvocation(request, reply, id, prepared, admission.value)
+  );
 }
 
-async function handlePost(
+function handlePost(
   request: FastifyRequest,
   reply: FastifyReply,
   options: McpOptions,
@@ -376,48 +471,41 @@ async function handlePost(
     return invalidInput(reply);
   }
   if (
+    routingHeaders.some(
+      (header) => (request.raw.headersDistinct?.[header]?.length ?? 0) > 1,
+    )
+  ) {
+    return invalidInput(reply);
+  }
+  if (
     isJSONRPCNotification(message) &&
     message.method === "notifications/initialized"
   ) {
-    return serveProtocol(request, reply, options, tools, undefined);
+    return serveProtocol(request, reply, options, tools);
   }
   if (!isJSONRPCRequest(message)) {
     return invalidInput(reply);
   }
 
   const { id, method, params } = message;
-  try {
-    const isBootstrap =
-      isInitializeRequest(message) || method === "server/discover";
-    if (!isBootstrap && method !== "tools/call") {
-      return ["tools/list", "ping"].includes(method)
-        ? await serveProtocol(request, reply, options, tools, undefined, id)
-        : failure(reply, 400, -32601, "Unknown MCP method", id);
-    }
-    const prepared =
-      method === "tools/call" ? prepareTool(params, tools) : undefined;
-    if (!isBootstrap && !prepared) {
-      return invalidInput(reply, id);
-    }
-    const actor = await admitRequest(
-      request,
-      reply,
-      options,
-      admit,
-      id,
-      prepared,
-    );
-    if (!actor) {
-      return reply;
-    }
-    const invocation =
-      prepared && createInvocation(request, reply, id, prepared, actor);
-    return await serveProtocol(request, reply, options, tools, invocation, id);
-  } catch (error) {
-    return reply.sent || request.mcpContext.signal.aborted
-      ? reply
-      : technicalFailure(request, reply, error, id);
+  request.mcpContext.id = id;
+  if (["tools/list", "ping"].includes(method)) {
+    return serveProtocol(request, reply, options, tools);
   }
+  if (
+    !isInitializeRequest(message) &&
+    !["server/discover", "tools/call"].includes(method)
+  ) {
+    return failure(reply, 400, -32601, "Unknown MCP method", id);
+  }
+  const prepared =
+    method === "tools/call" ? prepareTool(params, tools, reply, id) : undefined;
+  if (method === "tools/call" && !prepared) {
+    return reply;
+  }
+  return serveProtocol(request, reply, options, tools, () =>
+    authorizeInvocation(request, reply, options, admit, id, prepared),
+  );
 }
 
 export function buildMcpRoutes(

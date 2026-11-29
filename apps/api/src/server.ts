@@ -94,18 +94,24 @@ export async function buildServer(
       );
     }
     if (container.mcp) {
-      if (!container.oauth || container.oauth.issuer !== container.mcp.issuer) {
+      if (container.oauth?.issuer !== container.mcp.issuer) {
         throw new Error("Invalid MCP configuration");
       }
-      const [{ buildMcpRoutes }, { oauthRequestBudget }] = await Promise.all([
-        import("#adapters/mcp/mcp.routes"),
-        import("#adapters/iam/oauth-provider"),
-      ]);
+      const [{ buildMcpRoutes }, { buildMcpTools }, { oauthRequestBudget }] =
+        await Promise.all([
+          import("#adapters/mcp/mcp.routes"),
+          import("#adapters/mcp/mcp-tools"),
+          import("#adapters/iam/oauth-provider"),
+        ]);
       await app.register(
         buildMcpRoutes(
           container.mcp,
           container.oauth.admitResource,
           oauthRequestBudget,
+          buildMcpTools(
+            container.iam.accounts.getCurrentAccount,
+            container.notifications,
+          ),
         ),
       );
     }
