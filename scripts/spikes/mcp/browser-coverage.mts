@@ -41,7 +41,7 @@ export const browserInstrumentation: Plugin = {
   },
 };
 
-export async function readBrowserCoverage(...targets: Locator[]) {
+export function readBrowserCoverage(...targets: Locator[]) {
   return Promise.all(
     targets.map((target) =>
       target.evaluate(() => {
@@ -72,14 +72,14 @@ export async function writeBrowserCoverage(
   const records = ["view.tsx", "view-host.mts"].map((file) => {
     const path = mapped
       .files()
-      .find((path) => path.replaceAll("\\", "/").endsWith(`/${file}`));
+      .find((source) => source.replaceAll("\\", "/").endsWith(`/${file}`));
     assert(path, `Missing mapped browser coverage for ${file}`);
-    const coverage = mapped.fileCoverageFor(path);
-    const lines = Object.entries(coverage.getLineCoverage()).map(
+    const fileCoverage = mapped.fileCoverageFor(path);
+    const lines = Object.entries(fileCoverage.getLineCoverage()).map(
       ([line, count]) => `DA:${line},${count}`,
     );
-    const branches = Object.entries(coverage.b).flatMap(([id, hits]) => {
-      const line = coverage.branchMap[id]?.loc.start.line;
+    const branches = Object.entries(fileCoverage.b).flatMap(([id, hits]) => {
+      const line = fileCoverage.branchMap[id]?.loc.start.line;
       return line
         ? hits.map((count, index) => `BRDA:${line},${id},${index},${count}`)
         : [];

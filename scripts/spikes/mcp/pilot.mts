@@ -120,7 +120,9 @@ export async function servePilotWeb(
 async function main() {
   const cleanup: (() => unknown)[] = [];
   const close = () =>
-    Promise.allSettled(cleanup.map(async (release) => release()));
+    Promise.allSettled(
+      cleanup.map((release) => Promise.resolve().then(release)),
+    );
   try {
     const configFile = process.env["MCP_PILOT_CONFIG"];
     if (!configFile) throw new Error("MCP_PILOT_CONFIG is required");

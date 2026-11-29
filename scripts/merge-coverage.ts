@@ -138,9 +138,13 @@ if (
     coverageReports.push(
       [
         "coverage/mcp-spike/lcov.info",
-        ["adapter.mts", "fixture.mts", "oauth.mts", "pilot.mts"].map(
-          (file) => spike + file,
-        ),
+        [
+          "adapter.mts",
+          "browser-coverage.mts",
+          "fixture.mts",
+          "oauth.mts",
+          "pilot.mts",
+        ].map((file) => spike + file),
       ],
       [
         "coverage/mcp-spike-browser/lcov.info",

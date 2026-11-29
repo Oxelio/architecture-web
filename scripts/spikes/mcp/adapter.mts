@@ -5,6 +5,7 @@ import {
 } from "@modelcontextprotocol/ext-apps/server";
 import { NodeStreamableHTTPServerTransport } from "@modelcontextprotocol/node";
 import { McpServer } from "@modelcontextprotocol/server";
+import type { FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 
 import type { ApplicationModule } from "../../../apps/api/src/composition-root/application.module.js";
@@ -149,6 +150,10 @@ function success(data: Record<string, unknown>) {
   };
 }
 
+function declaredScope(permission: Permission) {
+  return [{ type: "oauth2", scopes: [permission] }] as const;
+}
+
 function buildMcpServer(
   module: ApplicationModule,
   metadata: string,
@@ -160,9 +165,6 @@ function buildMcpServer(
     name: "architecture-web-mcp-feasibility",
     version: "0.0.0",
   });
-  function declaredScope(permission: Permission) {
-    return [{ type: "oauth2", scopes: [permission] }] as const;
-  }
   function guarded<Input>(
     permission: Permission,
     execute: (
@@ -290,16 +292,69 @@ const httpStatus = {
   temporarily_unavailable: 503,
 };
 
+function createEndpointHandler(
+  fixture: Fixture,
+  metadata: string,
+  html: string,
+  httpErrors: boolean,
+) {
+  return async (request: FastifyRequest, reply: FastifyReply) => {
+    const bearer = /^[Bb][Ee][Aa][Rr][Ee][Rr] ([A-Za-z\d._~-]{1,2048})$/u.exec(
+      request.headers.authorization ?? "",
+    )?.[1];
+    const call = namedCall.safeParse(request.body);
+    const requested = call.success
+      ? toolPermissions.get(call.data.params.name)
+      : undefined;
+    const admission =
+      httpErrors && requested
+        ? await classify(fixture, bearer, requested)
+        : undefined;
+    if (requested && typeof admission === "string") {
+      if (admission === "invalid_token" || admission === "insufficient_scope") {
+        reply.header(
+          "WWW-Authenticate",
+          challenge(metadata, requested, admission),
+        );
+      }
+      return reply.code(httpStatus[admission]).send({ error: admission });
+    }
+    const mcp = buildMcpServer(
+      fixture.module,
+      metadata,
+      html,
+      (permission) =>
+        requested === permission && admission !== undefined
+          ? Promise.resolve(admission)
+          : classify(fixture, bearer, permission),
+      async () =>
+        typeof (await classify(fixture, bearer, permissions.write, false)) !==
+        "string",
+    );
+    const transport = new NodeStreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+      enableJsonResponse: true,
+    });
+    reply.hijack();
+    reply.raw.setHeader("Cache-Control", "no-store");
+    reply.raw.once("close", () => {
+      void mcp.close().catch(() => undefined);
+    });
+    await mcp.connect(transport);
+    await transport.handleRequest(request.raw, reply.raw, request.body);
+  };
+}
+
 export async function mountProbe(
   fixture: Fixture,
   html: string,
   { httpDiagnostic = false }: { httpDiagnostic?: boolean } = {},
 ) {
-  const { api, issuer, resource, module } = fixture;
+  const { api, issuer, resource } = fixture;
   const host = new URL(issuer).host;
   const metadataPath = "/.well-known/oauth-protected-resource/mcp";
   const metadata = issuer + metadataPath;
-  await api.register(async (app) => {
+  await api.register((app, _options, registered) => {
     app.addHook("onRequest", (request, reply, done) => {
       reply.header("Cache-Control", "no-store");
       if (
@@ -326,66 +381,20 @@ export async function mountProbe(
       handler: (_request, reply) =>
         reply.header("Allow", "POST").code(405).send(),
     });
-    function registerEndpoint(path: string, httpErrors: boolean) {
+    const routeOptions = { bodyLimit: 8192, config: { cors: false } };
+    app.post(
+      "/mcp",
+      routeOptions,
+      createEndpointHandler(fixture, metadata, html, false),
+    );
+    // The local test exercises the HTTP envelope on a fixed diagnostic route.
+    if (httpDiagnostic) {
       app.post(
-        path,
-        { bodyLimit: 8192, config: { cors: false } },
-        async (request, reply) => {
-          const bearer =
-            /^[Bb][Ee][Aa][Rr][Ee][Rr] ([A-Za-z\d._~-]{1,2048})$/u.exec(
-              request.headers.authorization ?? "",
-            )?.[1];
-          const call = namedCall.safeParse(request.body);
-          const requested = call.success
-            ? toolPermissions.get(call.data.params.name)
-            : undefined;
-          const admission =
-            httpErrors && requested
-              ? await classify(fixture, bearer, requested)
-              : undefined;
-          if (httpErrors && requested && admission !== undefined) {
-            const result = admission;
-            if (typeof result === "string") {
-              if (result === "invalid_token" || result === "insufficient_scope")
-                reply.header(
-                  "WWW-Authenticate",
-                  challenge(metadata, requested, result),
-                );
-              return reply.code(httpStatus[result]).send({ error: result });
-            }
-          }
-          const mcp = buildMcpServer(
-            module,
-            metadata,
-            html,
-            (permission) =>
-              requested === permission && admission !== undefined
-                ? Promise.resolve(admission)
-                : classify(fixture, bearer, permission),
-            async () =>
-              typeof (await classify(
-                fixture,
-                bearer,
-                permissions.write,
-                false,
-              )) !== "string",
-          );
-          const transport = new NodeStreamableHTTPServerTransport({
-            sessionIdGenerator: undefined,
-            enableJsonResponse: true,
-          });
-          reply.hijack();
-          reply.raw.setHeader("Cache-Control", "no-store");
-          reply.raw.once("close", () => {
-            void mcp.close().catch(() => undefined);
-          });
-          await mcp.connect(transport);
-          await transport.handleRequest(request.raw, reply.raw, request.body);
-        },
+        "/spike-http",
+        routeOptions,
+        createEndpointHandler(fixture, metadata, html, true),
       );
     }
-    registerEndpoint("/mcp", false);
-    // The local test exercises the HTTP envelope on a fixed diagnostic route.
-    if (httpDiagnostic) registerEndpoint("/spike-http", true);
+    registered();
   });
 }

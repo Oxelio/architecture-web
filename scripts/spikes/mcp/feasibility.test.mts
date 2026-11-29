@@ -26,7 +26,7 @@ import {
   browserInstrumentation,
   readBrowserCoverage,
   writeBrowserCoverage,
-} from "./browser-coverage.test.mjs";
+} from "./browser-coverage.mjs";
 import {
   clientId,
   permissions,

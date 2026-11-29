@@ -125,13 +125,13 @@ export async function authorize(input: {
     authorizationUrl.searchParams.get("code_challenge_method"),
     "S256",
   );
-  const start = await protocolRedirect(await request(authorizationUrl.href));
+  const start = protocolRedirect(await request(authorizationUrl.href));
   const login = await decisionRedirect(await request(start, { confirm: true }));
-  const consent = await protocolRedirect(await request(login));
+  const consent = protocolRedirect(await request(login));
   const resume = await decisionRedirect(
     await request(consent, selected ? { selected } : { deny: true }),
   );
-  const callback = new URL(await protocolRedirect(await request(resume)));
+  const callback = new URL(protocolRedirect(await request(resume)));
   assert.equal(callback.origin + callback.pathname, redirectUri);
   assert(
     callback.searchParams.get("state") === state,
