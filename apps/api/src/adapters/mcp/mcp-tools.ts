@@ -51,10 +51,9 @@ export function buildMcpTools(
         )?.value;
         const identifier = username ?? "••••@••••";
         const creationDate = createdAt.slice(0, 10);
+        const verification = isEmailVerified ? "verified" : "unverified";
         const emailState =
-          email === null
-            ? ""
-            : ` Email verification: ${isEmailVerified ? "verified" : "unverified"}.`;
+          email === null ? "" : ` Email verification: ${verification}.`;
         return toolResult(
           {
             identifier,
