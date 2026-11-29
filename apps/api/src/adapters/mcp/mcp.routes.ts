@@ -1,5 +1,3 @@
-import { Readable } from "node:stream";
-
 import {
   type CallToolResult,
   createMcpHandler,
@@ -251,9 +249,7 @@ async function serveProtocol(
   if (contentType) {
     reply.type(contentType);
   }
-  return reply
-    .code(response.status)
-    .send(response.body ? Readable.fromWeb(response.body) : undefined);
+  return reply.code(response.status).send(response.body ?? undefined);
 }
 
 function prepareMessage(body: unknown) {
