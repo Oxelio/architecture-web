@@ -44,14 +44,22 @@ const decision = z.union([
 function authorizationQuery(
   input: URLSearchParams,
 ): URLSearchParams | undefined {
-  if (new Set(input.keys()).size !== input.size) {
-    return undefined;
+  const query = new URLSearchParams();
+  const seen = new Set<string>();
+  // RFC 6749 §3.1 and erratum 5708 ignore unrecognized parameters, even
+  // when repeated. Reject duplicates of parameters recognized by our profile.
+  for (const [name, value] of input) {
+    if (!authParameters.has(name)) {
+      continue;
+    }
+    if (seen.has(name)) {
+      return undefined;
+    }
+    seen.add(name);
+    if (value) {
+      query.set(name, value);
+    }
   }
-  // RFC 6749 §3.1 omits empty and unrecognized parameters. Keep them out
-  // of the provider so extensions cannot change this authorization profile.
-  const query = new URLSearchParams(
-    [...input].filter(([name, value]) => authParameters.has(name) && value),
-  );
   if (
     query.get("response_type") === "code" &&
     (!query.has("response_mode") || query.get("response_mode") === "query") &&

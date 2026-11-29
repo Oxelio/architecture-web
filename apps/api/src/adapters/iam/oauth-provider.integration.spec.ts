@@ -532,7 +532,10 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       const requested = authorization(client.state.publicId);
       for (const duplicate of [
         "&resource=https://other.example.test",
-        "&ui_locales=fr&ui_locales=en",
+        "&resource=",
+        "&%73cope=account.read",
+        "&response_mode=&response_mode=query",
+        "&state=first&state=second",
       ]) {
         const rejected = await user.request(requested + duplicate);
         expect(rejected.status).toBe(400);
@@ -556,7 +559,7 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       }
       const initial = await user.request(
         requested +
-          "&ui_locales=fr-CA+fr&future_hint=example&response_mode=&request=ignored&prompt=none",
+          "&ui_locales=fr-CA+fr&ui_locales=en&future_hint=example&future_hint=&response_mode=&request=ignored&prompt=none",
       );
       expect(initial.status).toBe(303);
       const loginPath = location(initial);
