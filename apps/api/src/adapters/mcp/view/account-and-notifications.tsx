@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import {
   type AccountSummary,
@@ -16,7 +16,11 @@ import { approvedContent, knownRefusal } from "./view-result.js";
 type Notice =
   ReturnType<typeof knownRefusal> | "unavailable" | "refreshed" | "saved";
 type Operation = "account" | "preferences" | "write";
-export function AccountAndNotifications({ bridge }: { bridge: ViewBridge }) {
+export function AccountAndNotifications({
+  bridge,
+}: {
+  readonly bridge: ViewBridge;
+}) {
   const [account, setAccount] = useState<AccountSummary>();
   const [preferences, setPreferences] = useState<PreferenceSnapshot>();
   const [notice, setNotice] = useState<Notice>();
@@ -27,7 +31,30 @@ export function AccountAndNotifications({ bridge }: { bridge: ViewBridge }) {
   const session = useRef<AbortController | undefined>(undefined);
   const acceptsInitialResult = useRef(true);
   const pending = useRef<Operation | undefined>(undefined);
+  const accountHeading = useRef<HTMLHeadingElement>(null);
+  const readPreferencesButton = useRef<HTMLButtonElement>(null);
+  const focusAfterRemoval = useRef<{
+    source: HTMLButtonElement;
+    target: HTMLElement;
+  } | null>(null);
   const t = messages[language];
+
+  useLayoutEffect(() => {
+    const recovery = focusAfterRemoval.current;
+    focusAfterRemoval.current = null;
+    if (recovery) {
+      const { source, target } = recovery;
+      const owner = source.ownerDocument;
+      // Honor focus that moved within the view or back to the host.
+      if (
+        !source.isConnected &&
+        owner.activeElement === owner.body &&
+        owner.hasFocus()
+      ) {
+        target.focus();
+      }
+    }
+  });
 
   useEffect(() => {
     const lifetime = new AbortController();
@@ -88,12 +115,22 @@ export function AccountAndNotifications({ bridge }: { bridge: ViewBridge }) {
     };
   }, [bridge]);
 
+  function recoverFocusOnRemoval(
+    source: HTMLButtonElement,
+    target: HTMLElement | null,
+  ) {
+    if (target && source.ownerDocument.activeElement === source) {
+      focusAfterRemoval.current = { source, target };
+    }
+  }
+
   async function run(
     operation: Operation,
+    source: HTMLButtonElement,
     perform: (signal: AbortSignal) => Promise<void>,
   ) {
     const signal = session.current?.signal;
-    if (!ready || !signal || signal.aborted || pending.current) {
+    if (!ready || busy || !signal || signal.aborted || pending.current) {
       return;
     }
     acceptsInitialResult.current = false;
@@ -106,11 +143,14 @@ export function AccountAndNotifications({ bridge }: { bridge: ViewBridge }) {
         return;
       }
       const refusal = knownRefusal(error);
+      if (operation === "write") {
+        recoverFocusOnRemoval(source, readPreferencesButton.current);
+        if (!refusal) {
+          setUncertainWrite(true);
+        }
+      }
       if (operation !== "account") {
         setPreferences(undefined);
-      }
-      if (operation === "write" && !refusal) {
-        setUncertainWrite(true);
       }
       setNotice(refusal ?? "unavailable");
     } finally {
@@ -121,8 +161,8 @@ export function AccountAndNotifications({ bridge }: { bridge: ViewBridge }) {
     }
   }
 
-  function readAccount() {
-    return run("account", async (signal) => {
+  function readAccount(source: HTMLButtonElement) {
+    return run("account", source, async (signal) => {
       const result = await bridge.callServerTool(
         { name: "get_my_account", arguments: {} },
         { signal },
@@ -130,13 +170,15 @@ export function AccountAndNotifications({ bridge }: { bridge: ViewBridge }) {
       if (signal.aborted) {
         return;
       }
-      setAccount(accountSummary.parse(approvedContent(result)));
+      const summary = accountSummary.parse(approvedContent(result));
+      recoverFocusOnRemoval(source, accountHeading.current);
+      setAccount(summary);
       setNotice(undefined);
     });
   }
 
-  function readPreferences() {
-    return run("preferences", async (signal) => {
+  function readPreferences(source: HTMLButtonElement) {
+    return run("preferences", source, async (signal) => {
       const result = await bridge.callServerTool(
         { name: "get_notification_preferences", arguments: {} },
         { signal },
@@ -150,11 +192,11 @@ export function AccountAndNotifications({ bridge }: { bridge: ViewBridge }) {
     });
   }
 
-  function changePreference(desired: Preference) {
+  function changePreference(source: HTMLButtonElement, desired: Preference) {
     if (!preferences?.canChange) {
       return;
     }
-    return run("write", async (signal) => {
+    return run("write", source, async (signal) => {
       const result = await bridge.callServerTool(
         { name: "set_notification_preference", arguments: desired },
         { signal },
@@ -185,7 +227,9 @@ export function AccountAndNotifications({ bridge }: { bridge: ViewBridge }) {
     <main>
       <h1>{t.title}</h1>
       <section aria-labelledby="account-heading">
-        <h2 id="account-heading">{t.account}</h2>
+        <h2 id="account-heading" ref={accountHeading} tabIndex={-1}>
+          {t.account}
+        </h2>
         {account ? (
           <dl>
             <dt>{t.identifier}</dt>
@@ -208,8 +252,9 @@ export function AccountAndNotifications({ bridge }: { bridge: ViewBridge }) {
         ) : (
           <button
             type="button"
-            disabled={!ready || busy}
-            onClick={() => void readAccount()}
+            disabled={!ready}
+            aria-disabled={busy || undefined}
+            onClick={(event) => void readAccount(event.currentTarget)}
           >
             {t.loadAccount}
           </button>
@@ -228,9 +273,13 @@ export function AccountAndNotifications({ bridge }: { bridge: ViewBridge }) {
                   {preferences.canChange && (
                     <button
                       type="button"
-                      disabled={!ready || busy}
-                      onClick={() =>
-                        void changePreference({ channel, enabled: !enabled })
+                      disabled={!ready}
+                      aria-disabled={busy || undefined}
+                      onClick={(event) =>
+                        void changePreference(event.currentTarget, {
+                          channel,
+                          enabled: !enabled,
+                        })
                       }
                     >
                       {enabled ? t.disable : t.enable} {t[channel]}
@@ -243,13 +292,15 @@ export function AccountAndNotifications({ bridge }: { bridge: ViewBridge }) {
         )}
         <button
           type="button"
-          disabled={!ready || busy}
-          onClick={() => void readPreferences()}
+          ref={readPreferencesButton}
+          disabled={!ready}
+          aria-disabled={busy || undefined}
+          onClick={(event) => void readPreferences(event.currentTarget)}
         >
           {t.readPreferences}
         </button>
       </section>
-      <p role="status">{busy ? t.busy : feedback}</p>
+      <output>{busy ? t.busy : feedback}</output>
       {uncertainWrite && <p role="alert">{t.unconfirmed}</p>}
     </main>
   );

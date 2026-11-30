@@ -41,8 +41,10 @@ export default async function buildMcpApp() {
     ul { padding-inline-start: 1.4rem; }
     li { margin-block: 0.5rem; }
     button { font: inherit; margin-inline-start: 0.35rem; margin-block: 0.15rem; padding: 0.25rem 0.5rem; }
-    button:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+    button[aria-disabled="true"] { color: GrayText; }
+    :is(button, h2):focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
     dd { overflow-wrap: anywhere; }
+    output { display: block; margin-block: 1em; }
   </style>
 </head>
 <body>

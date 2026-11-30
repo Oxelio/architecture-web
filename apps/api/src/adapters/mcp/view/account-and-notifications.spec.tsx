@@ -73,7 +73,7 @@ async function mount(
     show: (initial: CallToolResult) =>
       act(() => bridge.ontoolresult?.(initial)),
     text: () => element.textContent,
-    status: () => element.querySelector("[role=status]")?.textContent,
+    status: () => element.querySelector("output")?.textContent,
     alert: () => element.querySelector("[role=alert]")?.textContent,
   };
 }
@@ -118,13 +118,37 @@ describe("Account and notifications MCP App", () => {
     expect(view.call).not.toHaveBeenCalled();
   });
 
+  it("leaves focus on preferences when the user moves there during an account read", async () => {
+    const view = await mount();
+    const summary = Promise.withResolvers<CallToolResult>();
+    view.call.mockReturnValueOnce(summary.promise);
+    const loadAccount = view.button("Show account summary");
+    const readPreferences = view.button("Read current preferences");
+    loadAccount?.focus();
+    expect(document.activeElement).toBe(loadAccount);
+    await view.click("Show account summary");
+    readPreferences?.focus();
+    expect(document.activeElement).toBe(readPreferences);
+    await act(async () =>
+      summary.resolve(
+        result({ identifier: "alice", creationDate: "2025-01-04" }),
+      ),
+    );
+    expect(view.button("Show account summary")).toBeUndefined();
+    expect(view.text()).toContain("alice");
+    expect(document.activeElement).toBe(readPreferences);
+  });
+
   it("displays a change only after its matching result, then reads the current state through the same tool", async () => {
     const view = await mount();
     view.show(state(true));
     const mutation = Promise.withResolvers<CallToolResult>();
     view.call.mockReturnValueOnce(mutation.promise);
     await view.click("Disable Email");
-    expect(view.button("Disable Slack")?.disabled).toBe(true);
+    expect(view.button("Disable Slack")?.getAttribute("aria-disabled")).toBe(
+      "true",
+    );
+    expect(view.button("Disable Slack")?.disabled).toBe(false);
     await view.click("Disable Slack");
     expect(view.call).toHaveBeenCalledExactlyOnceWith(
       {

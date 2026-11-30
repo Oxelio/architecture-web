@@ -37,7 +37,7 @@ async function browserHostScript() {
           const iframe = document.createElement("iframe");
           iframe.sandbox.add("allow-scripts");
           iframe.title = "Architecture Web";
-          document.body.append(iframe);
+          document.body.prepend(iframe);
           const peer = iframe.contentWindow;
           const bridge = new AppBridge(null, { name: "Local host", version: "1.0.0" },
             { serverTools: {} }, { hostContext: { locale: "en" } });
@@ -97,6 +97,7 @@ it.runIf(Boolean(executablePath))(
       let canWrite = false;
       let emailEnabled = true;
       let dropWriteResponse = false;
+      let pendingWrite: Promise<void> | undefined;
       const admit = vi.fn<McpAdmit>(async (input) => {
         expect(input.token).toBe(credential);
         if (input.permission === permissions.write && !canWrite) {
@@ -196,7 +197,7 @@ it.runIf(Boolean(executablePath))(
         if (route.request().url() === hostUrl) {
           return route.fulfill({
             contentType: "text/html",
-            body: "<!doctype html><title>Local synthetic MCP host</title>",
+            body: "<!doctype html><title>Local synthetic MCP host</title><button>Host control</button>",
           });
         }
         networkRequests.push(route.request().url());
@@ -209,6 +210,9 @@ it.runIf(Boolean(executablePath))(
           expect(frame).toBe(page.mainFrame());
           const params = toolParams.parse(input);
           viewCalls.push(params);
+          if (params.name === "set_notification_preference") {
+            await pendingWrite;
+          }
           const response = await post("tools/call", params, true);
           if (
             dropWriteResponse &&
@@ -250,8 +254,16 @@ it.runIf(Boolean(executablePath))(
       ).toBe(0);
       expect(viewCalls).toEqual([]);
 
-      await view.getByRole("button", { name: "Show account summary" }).click();
+      await view
+        .getByRole("button", { name: "Show account summary" })
+        .press("Enter");
       await view.getByText("••••@••••").waitFor();
+      const account = view.getByRole("heading", { name: "Account summary" });
+      await expect
+        .poll(() => account.evaluate((el) => el.matches(":focus-visible")))
+        .toBe(true);
+      await page.keyboard.press("Tab");
+      await read.and(view.locator(":focus")).waitFor();
       const text = await view.locator("main").innerText();
       expect(text).toContain("2026-11-28");
       expect(text).toContain("Verified");
@@ -265,22 +277,42 @@ it.runIf(Boolean(executablePath))(
       }
 
       canWrite = true;
-      await read.click();
-      await view.getByRole("button", { name: "Disable Email" }).waitFor();
+      await page.keyboard.press("Enter");
+      const disableEmail = view.getByRole("button", { name: "Disable Email" });
+      await disableEmail.waitFor();
+      await read.and(view.locator(":focus")).waitFor();
       canWrite = false;
-      await view.getByRole("button", { name: "Disable Email" }).click();
+      await disableEmail.press("Enter");
       await expect
         .poll(() => status.textContent())
         .toBe("The current connection does not allow this operation.");
       expect(update).not.toHaveBeenCalled();
       expect(admit.mock.calls.at(-1)?.[0].permission).toBe(permissions.write);
+      expect(await disableEmail.count()).toBe(0);
+      await read.and(view.locator(":focus")).waitFor();
 
       canWrite = true;
-      await read.click();
-      await view.getByRole("button", { name: "Disable Email" }).press("Enter");
+      await page.keyboard.press("Enter");
+      const write = Promise.withResolvers<undefined>();
+      pendingWrite = write.promise;
+      await disableEmail.press("Enter");
+      try {
+        await expect
+          .poll(() => status.textContent())
+          .toBe("Waiting for the operation…");
+        await disableEmail
+          .and(view.locator(":focus"))
+          .waitFor({ timeout: 2_000 });
+        await page.keyboard.press("Enter");
+        expect(update).not.toHaveBeenCalled();
+      } finally {
+        write.resolve(undefined);
+      }
       await expect
         .poll(() => status.textContent())
         .toBe("Preference change confirmed.");
+      const enableEmail = view.getByRole("button", { name: "Enable Email" });
+      await enableEmail.and(view.locator(":focus")).waitFor();
       expect(await email.textContent()).toContain("Email — Disabled");
       expect(update).toHaveBeenCalledExactlyOnceWith({
         actorUserId: "internal-fixture-id",
@@ -306,15 +338,17 @@ it.runIf(Boolean(executablePath))(
       });
 
       dropWriteResponse = true;
-      await view.getByRole("button", { name: "Enable Email" }).click();
+      await page.keyboard.press("Space");
       await view.getByRole("alert").waitFor();
+      await read.and(view.locator(":focus")).waitFor();
       expect(await status.textContent()).not.toContain("confirmed");
       expect(update).toHaveBeenCalledTimes(2);
       expect(
         await view.getByRole("button", { name: "Disable Email" }).count(),
       ).toBe(0);
-      await read.click();
+      await page.keyboard.press("Enter");
       await expect.poll(() => email.textContent()).toContain("Email — Enabled");
+      await read.and(view.locator(":focus")).waitFor();
       expect(await view.getByRole("alert").count()).toBe(0);
       expect(update).toHaveBeenCalledTimes(2);
       expect(viewCalls.map(({ name }) => name)).toEqual([
@@ -326,6 +360,31 @@ it.runIf(Boolean(executablePath))(
         "set_notification_preference",
         "get_notification_preferences",
       ]);
+
+      dropWriteResponse = false;
+      const staleWrite = Promise.withResolvers<undefined>();
+      pendingWrite = staleWrite.promise;
+      canWrite = false;
+      await disableEmail.press("Enter");
+      const hostControl = page.getByRole("button", { name: "Host control" });
+      try {
+        await expect
+          .poll(() => status.textContent())
+          .toBe("Waiting for the operation…");
+        // Email → Slack → SMS → read → the next control outside the iframe.
+        for (let count = 0; count < 4; count++) {
+          await page.keyboard.press("Tab");
+        }
+        await hostControl.and(page.locator(":focus")).waitFor();
+      } finally {
+        staleWrite.resolve(undefined);
+      }
+      await expect
+        .poll(() => status.textContent())
+        .toBe("The current connection does not allow this operation.");
+      await hostControl.and(page.locator(":focus")).waitFor();
+      expect(await disableEmail.count()).toBe(0);
+      expect(update).toHaveBeenCalledTimes(2);
       expect(
         await view.locator("html").evaluate(async () => {
           try {
