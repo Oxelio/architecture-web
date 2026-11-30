@@ -1,4 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 
 import {
   type AccountSummary,
@@ -115,18 +121,29 @@ export function AccountAndNotifications({
     };
   }, [bridge]);
 
-  function recoverFocusOnRemoval(
-    source: HTMLButtonElement,
-    target: HTMLElement | null,
-  ) {
-    if (target && source.ownerDocument.activeElement === source) {
-      focusAfterRemoval.current = { source, target };
-    }
-  }
+  const recoverFocusOnRemoval = useCallback(
+    (source: HTMLButtonElement, target: HTMLElement | null) => {
+      if (target && source.ownerDocument.activeElement === source) {
+        focusAfterRemoval.current = { source, target };
+      }
+    },
+    [],
+  );
+  const trackPreferenceButton = useCallback(
+    (button: HTMLButtonElement | null) => {
+      if (!button) {
+        return undefined;
+      }
+      // Ref cleanup sees the focused button before its DOM node is removed.
+      return () => {
+        recoverFocusOnRemoval(button, readPreferencesButton.current);
+      };
+    },
+    [recoverFocusOnRemoval],
+  );
 
   async function run(
     operation: Operation,
-    source: HTMLButtonElement,
     perform: (signal: AbortSignal) => Promise<void>,
   ) {
     const signal = session.current?.signal;
@@ -143,11 +160,8 @@ export function AccountAndNotifications({
         return;
       }
       const refusal = knownRefusal(error);
-      if (operation === "write") {
-        recoverFocusOnRemoval(source, readPreferencesButton.current);
-        if (!refusal) {
-          setUncertainWrite(true);
-        }
+      if (operation === "write" && !refusal) {
+        setUncertainWrite(true);
       }
       if (operation !== "account") {
         setPreferences(undefined);
@@ -162,7 +176,7 @@ export function AccountAndNotifications({
   }
 
   function readAccount(source: HTMLButtonElement) {
-    return run("account", source, async (signal) => {
+    return run("account", async (signal) => {
       const result = await bridge.callServerTool(
         { name: "get_my_account", arguments: {} },
         { signal },
@@ -177,8 +191,8 @@ export function AccountAndNotifications({
     });
   }
 
-  function readPreferences(source: HTMLButtonElement) {
-    return run("preferences", source, async (signal) => {
+  function readPreferences() {
+    return run("preferences", async (signal) => {
       const result = await bridge.callServerTool(
         { name: "get_notification_preferences", arguments: {} },
         { signal },
@@ -192,11 +206,11 @@ export function AccountAndNotifications({
     });
   }
 
-  function changePreference(source: HTMLButtonElement, desired: Preference) {
+  function changePreference(desired: Preference) {
     if (!preferences?.canChange) {
       return;
     }
-    return run("write", source, async (signal) => {
+    return run("write", async (signal) => {
       const result = await bridge.callServerTool(
         { name: "set_notification_preference", arguments: desired },
         { signal },
@@ -273,10 +287,11 @@ export function AccountAndNotifications({
                   {preferences.canChange && (
                     <button
                       type="button"
+                      ref={trackPreferenceButton}
                       disabled={!ready}
                       aria-disabled={busy || undefined}
-                      onClick={(event) =>
-                        void changePreference(event.currentTarget, {
+                      onClick={() =>
+                        void changePreference({
                           channel,
                           enabled: !enabled,
                         })
@@ -295,7 +310,7 @@ export function AccountAndNotifications({
           ref={readPreferencesButton}
           disabled={!ready}
           aria-disabled={busy || undefined}
-          onClick={(event) => void readPreferences(event.currentTarget)}
+          onClick={() => void readPreferences()}
         >
           {t.readPreferences}
         </button>

@@ -98,6 +98,7 @@ it.runIf(Boolean(executablePath))(
       let emailEnabled = true;
       let dropWriteResponse = false;
       let pendingWrite: Promise<void> | undefined;
+      let pendingRead: Promise<void> | undefined;
       const admit = vi.fn<McpAdmit>(async (input) => {
         expect(input.token).toBe(credential);
         if (input.permission === permissions.write && !canWrite) {
@@ -213,6 +214,9 @@ it.runIf(Boolean(executablePath))(
           if (params.name === "set_notification_preference") {
             await pendingWrite;
           }
+          if (params.name === "get_notification_preferences") {
+            await pendingRead;
+          }
           const response = await post("tools/call", params, true);
           if (
             dropWriteResponse &&
@@ -247,6 +251,12 @@ it.runIf(Boolean(executablePath))(
       });
       const status = view.getByRole("status");
       const email = view.getByRole("listitem").filter({ hasText: "Email" });
+      const disableSlack = view.getByRole("button", { name: "Disable Slack" });
+      const focusedControl = () =>
+        view.locator("body").evaluate((body) => {
+          const active = body.ownerDocument.activeElement;
+          return active === body ? "BODY" : active?.textContent;
+        });
       await view.getByText(/These preferences are read-only/u).waitFor();
       expect(await email.textContent()).toContain("Email — Enabled");
       expect(
@@ -282,17 +292,30 @@ it.runIf(Boolean(executablePath))(
       await disableEmail.waitFor();
       await read.and(view.locator(":focus")).waitFor();
       canWrite = false;
+      const refusedWrite = Promise.withResolvers<undefined>();
+      pendingWrite = refusedWrite.promise;
       await disableEmail.press("Enter");
+      try {
+        await expect
+          .poll(() => status.textContent())
+          .toBe("Waiting for the operation…");
+        await page.keyboard.press("Tab");
+        await disableSlack.and(view.locator(":focus")).waitFor();
+      } finally {
+        refusedWrite.resolve(undefined);
+      }
       await expect
         .poll(() => status.textContent())
         .toBe("The current connection does not allow this operation.");
       expect(update).not.toHaveBeenCalled();
       expect(admit.mock.calls.at(-1)?.[0].permission).toBe(permissions.write);
       expect(await disableEmail.count()).toBe(0);
-      await read.and(view.locator(":focus")).waitFor();
+      expect
+        .soft(await focusedControl(), "focus after write refusal")
+        .toBe("Read current preferences");
 
       canWrite = true;
-      await page.keyboard.press("Enter");
+      await read.press("Enter");
       const write = Promise.withResolvers<undefined>();
       pendingWrite = write.promise;
       await disableEmail.press("Enter");
@@ -338,15 +361,28 @@ it.runIf(Boolean(executablePath))(
       });
 
       dropWriteResponse = true;
+      const uncertainWrite = Promise.withResolvers<undefined>();
+      pendingWrite = uncertainWrite.promise;
       await page.keyboard.press("Space");
+      try {
+        await expect
+          .poll(() => status.textContent())
+          .toBe("Waiting for the operation…");
+        await page.keyboard.press("Tab");
+        await disableSlack.and(view.locator(":focus")).waitFor();
+      } finally {
+        uncertainWrite.resolve(undefined);
+      }
       await view.getByRole("alert").waitFor();
-      await read.and(view.locator(":focus")).waitFor();
+      expect
+        .soft(await focusedControl(), "focus after uncertain write")
+        .toBe("Read current preferences");
       expect(await status.textContent()).not.toContain("confirmed");
       expect(update).toHaveBeenCalledTimes(2);
       expect(
         await view.getByRole("button", { name: "Disable Email" }).count(),
       ).toBe(0);
-      await page.keyboard.press("Enter");
+      await read.press("Enter");
       await expect.poll(() => email.textContent()).toContain("Email — Enabled");
       await read.and(view.locator(":focus")).waitFor();
       expect(await view.getByRole("alert").count()).toBe(0);
@@ -384,6 +420,41 @@ it.runIf(Boolean(executablePath))(
         .toBe("The current connection does not allow this operation.");
       await hostControl.and(page.locator(":focus")).waitFor();
       expect(await disableEmail.count()).toBe(0);
+      expect(update).toHaveBeenCalledTimes(2);
+
+      canWrite = true;
+      await read.press("Enter");
+      await disableEmail.waitFor();
+      const disableSms = view.getByRole("button", { name: "Disable SMS" });
+      for (const [writable, expectedFocus] of [
+        [true, "Disable SMS"],
+        [false, "Read current preferences"],
+      ] as const) {
+        const snapshot = Promise.withResolvers<undefined>();
+        pendingRead = snapshot.promise;
+        canWrite = writable;
+        await read.press("Enter");
+        try {
+          await expect
+            .poll(() => status.textContent())
+            .toBe("Waiting for the operation…");
+          await page.keyboard.press("Shift+Tab");
+          await disableSms.and(view.locator(":focus")).waitFor();
+        } finally {
+          snapshot.resolve(undefined);
+        }
+        await expect
+          .poll(() => status.textContent())
+          .toBe("Current preferences retrieved.");
+        expect
+          .soft(
+            await focusedControl(),
+            `focus after read with write=${writable}`,
+          )
+          .toBe(expectedFocus);
+      }
+      await view.getByText(/These preferences are read-only/u).waitFor();
+      expect(await disableSms.count()).toBe(0);
       expect(update).toHaveBeenCalledTimes(2);
       expect(
         await view.locator("html").evaluate(async () => {
