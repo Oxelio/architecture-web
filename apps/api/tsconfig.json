@@ -10,7 +10,7 @@
     "module": "nodenext",
     "resolveJsonModule": true,
     "target": "esnext",
-    "lib": ["esnext"],
+    "lib": ["esnext", "dom", "dom.iterable"],
     "types": ["node"],
 
     // Other Outputs
@@ -32,13 +32,18 @@
 
     // Recommended Options
     "strict": true,
-    // "jsx": "react-jsx",
+    "jsx": "react-jsx",
     "verbatimModuleSyntax": true,
     "isolatedModules": true,
     "noUncheckedSideEffectImports": true,
     "moduleDetection": "force",
     "skipLibCheck": true
   },
-  "include": ["src/**/*.ts", "test/manual-oauth/**/*.ts"],
+  "include": [
+    "src/**/*.ts",
+    "src/**/*.tsx",
+    "test/manual-oauth/**/*.ts",
+    "mcp-app.build.ts"
+  ],
   "exclude": ["node_modules", "dist"]
 }

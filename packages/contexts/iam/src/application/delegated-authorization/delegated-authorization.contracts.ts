@@ -99,6 +99,40 @@ export interface DelegatedAdmissionInput {
   readonly scope: readonly string[];
 }
 
+export interface DelegatedActor {
+  readonly accountId: string;
+}
+
+export interface DelegatedAdmission extends DelegatedActor {
+  readonly advisoryPermissionGranted?: boolean;
+}
+
+export const DelegatedAdmissionErrors = {
+  missingCredential: { code: "delegated_authorization.missing_credential" },
+  unusableCredential: { code: "delegated_authorization.unusable_credential" },
+  insufficientPermission: {
+    code: "delegated_authorization.insufficient_permission",
+  },
+} as const;
+
+export type DelegatedAdmissionError =
+  | (typeof DelegatedAdmissionErrors)[
+      "missingCredential" | "unusableCredential"]
+  | ((typeof DelegatedAdmissionErrors)["insufficientPermission"] & {
+      readonly recoveryPermission?: string;
+    });
+
+export type DelegatedAdmissionOutput = Result<
+  DelegatedAdmission,
+  DelegatedAdmissionError
+>;
+
+/** Transaction-bound result for the trusted OAuth bridge and its denial recorder. */
+export interface DelegatedAdmissionEvaluation {
+  readonly decision: DelegatedAdmissionOutput;
+  readonly subjectId?: string;
+}
+
 export interface ConnectedAuthorization {
   readonly id: string;
   readonly applicationId: string;

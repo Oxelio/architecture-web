@@ -1,12 +1,14 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const state = vi.hoisted(() => ({
   db: { destroy: vi.fn(), $pickTables: vi.fn() },
   redis: { quit: vi.fn(), disconnect: vi.fn() },
   createRedis: vi.fn(),
   buildIam: vi.fn(),
+  loadOAuth: vi.fn(),
   poll: vi.fn(),
 }));
+vi.mock("#config/oauth.config", () => ({ loadOAuthOptions: state.loadOAuth }));
 vi.mock("#config/app.config", () => ({
   loadConfig: () => ({
     database: {},
@@ -46,6 +48,81 @@ beforeEach(() => {
   state.poll.mockReturnValue(async () => undefined);
   state.db.destroy.mockResolvedValue(undefined);
   state.redis.quit.mockResolvedValue(undefined);
+});
+
+afterEach(() => vi.unstubAllEnvs());
+
+describe("MCP application composition", () => {
+  it("registers no MCP resource by default", async () => {
+    vi.stubEnv("MCP_CONFIG", undefined);
+    const app = await buildApplicationModule();
+    try {
+      expect(app.mcp).toBeUndefined();
+      expect(state.buildIam.mock.calls[0]?.at(-1)).toMatchObject({
+        delegatedResources: [],
+      });
+    } finally {
+      await app.dispose();
+    }
+  });
+
+  it("supplies one resource with the independent grants and exact bootstrap policy to IAM and OAuth", async () => {
+    const issuer = "https://issuer.example.test";
+    const resource = issuer + "/mcp";
+    const oauth = { issuer, trustProxy: true };
+    state.loadOAuth.mockReturnValue(oauth);
+    vi.stubEnv(
+      "MCP_CONFIG",
+      JSON.stringify({
+        enabled: true,
+        resource,
+        trustedProxyAddress: "192.0.2.1",
+      }),
+    );
+    const app = await buildApplicationModule();
+    try {
+      expect(app.mcp).toMatchObject({ issuer, resourceUri: resource });
+      expect(state.buildIam.mock.calls[0]?.at(-1)).toMatchObject({
+        oauth,
+        delegatedResources: [
+          {
+            id: "mcp",
+            uri: resource,
+            requiredClientPermissions: ["notifications.preferences.read"],
+            permissions: [
+              { code: "notifications.preferences.read" },
+              { code: "account.read" },
+              { code: "notifications.preferences.write" },
+            ],
+          },
+        ],
+      });
+      await expect(
+        buildApplicationModule([
+          {
+            id: "existing",
+            uri: resource,
+            permissions: [],
+          },
+        ]),
+      ).rejects.toThrow("Invalid MCP configuration");
+      expect(state.createRedis).toHaveBeenCalledOnce();
+    } finally {
+      await app.dispose();
+    }
+  });
+
+  it("fails before opening dependencies when enabled configuration cannot be bound to OAuth", async () => {
+    vi.stubEnv(
+      "MCP_CONFIG",
+      '{"enabled":true,"resource":"https://issuer.example.test/mcp","trustedProxyAddress":"192.0.2.1"}',
+    );
+    await expect(buildApplicationModule()).rejects.toThrow(
+      "Invalid MCP configuration",
+    );
+    expect(state.createRedis).not.toHaveBeenCalled();
+    expect(state.buildIam).not.toHaveBeenCalled();
+  });
 });
 
 describe("application worker lifecycle", () => {

@@ -108,6 +108,7 @@ jobs:
       - name: Test with coverage and real IAM integration
         env:
           MANUAL_OAUTH_BROWSER: /usr/bin/google-chrome
+          MCP_APP_BROWSER: /usr/bin/google-chrome
         run: pnpm ci:test:integration
 
       - name: Test CI tooling with native Node coverage
@@ -140,8 +141,34 @@ jobs:
             --test-reporter=lcov --test-reporter-destination=coverage/delegated-authorization/lcov.info \
             "$spike/feasibility.test.mjs" "$spike/revocation.test.mjs"
 
+      - name: Test the isolated MCP spike with Node and Chromium coverage
+        shell: bash
+        env:
+          VITE_API_BASE_URL: /v1
+          MCP_SPIKE_BROWSER: /usr/bin/google-chrome
+          MCP_SPIKE_BROWSER_LCOV: coverage/mcp-spike-browser/lcov.info
+        run: |
+          set -euo pipefail
+          spike=scripts/spikes/mcp
+          export MCP_SPIKE_PG_PASSWORD="$(openssl rand -hex 32)"
+          echo "::add-mask::$MCP_SPIKE_PG_PASSWORD"
+          npm ci --prefix "$spike" --ignore-scripts --no-audit --no-fund
+          npm --prefix "$spike" run typecheck
+          pnpm --filter web exec vite build --outDir ../../.env.mcp-pilot/web --emptyOutDir
+          trap 'docker compose -f "$spike/compose.yml" down --volumes' EXIT
+          docker compose -f "$spike/compose.yml" up -d --wait
+          export MCP_SPIKE_PG_PORT="$(docker compose -f "$spike/compose.yml" port postgres 5432 | cut -d: -f2)"
+          export MCP_SPIKE_REDIS_PORT="$(docker compose -f "$spike/compose.yml" port redis 6379 | cut -d: -f2)"
+          mkdir -p coverage/mcp-spike
+          node --import "./$spike/node_modules/tsx/dist/loader.mjs" --test --experimental-test-coverage \
+            --test-coverage-include="$spike/*.mts" --test-coverage-exclude="$spike/*.test.mts" \
+            --test-coverage-exclude="$spike/view-host.mts" \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=lcov --test-reporter-destination=coverage/mcp-spike/lcov.info \
+            "$spike/feasibility.test.mts"
+
       - name: Prepare repository-relative LCOV
-        run: node scripts/merge-coverage.ts --with-delegated-authorization
+        run: node scripts/merge-coverage.ts --with-delegated-authorization --with-mcp-spike
 
       - name: Export coverage from this run
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -155,7 +182,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          find node_modules apps packages -type d \( -name node_modules -o -name dist \) -prune -print0 |
+          find node_modules apps packages scripts/spikes/mcp/node_modules -type d \( -name node_modules -o -name dist \) -prune -print0 |
             tar --create --gzip --file="${RUNNER_TEMP}/sonar-type-context.tar.gz" --null --files-from=-
 
       - name: Export type context from this run

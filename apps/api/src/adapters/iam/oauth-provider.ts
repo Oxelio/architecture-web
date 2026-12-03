@@ -12,6 +12,7 @@ import Provider, { errors, interactionPolicy } from "oidc-provider";
 
 import type { OAuthOptions } from "#config/oauth.config";
 
+import { createOAuthResourceAdmission } from "./oauth-admission.js";
 import { createOAuthArtifacts, oauthScope } from "./oauth-artifacts.js";
 import { OAuthSecrets } from "./oauth-secrets.js";
 import { createOAuthTransactions } from "./oauth-transaction.js";
@@ -43,7 +44,7 @@ export function createOAuthProvider(
   const authority = new DelegatedAuthorization(resources);
   const transactions = createOAuthTransactions(store, sessions);
   const secrets = new OAuthSecrets(options.artifactKeys, options.bindingKeys);
-  const artifacts = createOAuthArtifacts(
+  const { accessTokenAuthority, ...artifacts } = createOAuthArtifacts(
     transactions,
     secrets,
     authority,
@@ -292,6 +293,13 @@ export function createOAuthProvider(
   });
 
   const callback = provider.callback();
+
+  const admitResource = createOAuthResourceAdmission(
+    transactions,
+    { accessTokenAuthority },
+    authority,
+    audit,
+  );
   return {
     issuer: options.issuer,
     provider,
@@ -356,52 +364,17 @@ export function createOAuthProvider(
         ingress.delete(req);
       }
     },
+    admitResource,
     async admit(input: {
       token: string;
       resourceId: string;
       permission: string;
     }) {
-      let subjectId: string | undefined;
-      const admitted = await transactions.run(
-        "shared",
-        performance.now() + oauthRequestBudget,
-        async (tx) => {
-          const token = await new artifacts.adapter("AccessToken").find(
-            input.token,
-          );
-          if (!token?.grantId) {
-            return;
-          }
-          const lineage = await artifacts.family(token.grantId);
-          if (
-            !lineage ||
-            token.aud !== lineage.resource.uri ||
-            token.accountId !== lineage.account_id
-          ) {
-            return;
-          }
-          subjectId = lineage.account_id;
-          const result = await authority.admit(tx.reader, {
-            credential: lineage.authority,
-            intendedResourceId: input.resourceId,
-            permission: input.permission,
-            scope: oauthScope(token.scope),
-          });
-          return result.success ? result.value : undefined;
-        },
-      );
-      if (!admitted) {
-        await audit?.record(
-          "iam.delegated-authorization-denied",
-          "denied",
-          {
-            actorType: subjectId ? "user" : "anonymous",
-            ...(subjectId && { actorId: subjectId, subjectId }),
-          },
-          { reason: "resource_admission_denied" },
-        );
-      }
-      return admitted;
+      const result = await admitResource({
+        ...input,
+        deadline: performance.now() + oauthRequestBudget,
+      });
+      return result.success ? { accountId: result.value.accountId } : undefined;
     },
   };
 }

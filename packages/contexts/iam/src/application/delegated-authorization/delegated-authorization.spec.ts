@@ -7,7 +7,10 @@ import {
 } from "#domain/delegated-authorization/client-application.entity";
 
 import type { DelegatedAuthorizationWriter } from "./delegated-authorization.contracts.js";
-import { delegatedAuthorizationApplication } from "./delegated-authorization.js";
+import {
+  DelegatedAuthorization,
+  delegatedAuthorizationApplication,
+} from "./delegated-authorization.js";
 
 const resource: ProtectedResource = {
   id: "resource",
@@ -15,6 +18,7 @@ const resource: ProtectedResource = {
   permissions: [
     { code: "read", description: "Read" },
     { code: "write", description: "Write" },
+    { code: "other", description: "Other" },
   ],
 };
 
@@ -77,8 +81,117 @@ function fixture() {
       write: (_accountId, run) => run(writer),
     },
   });
-  return { application, request, writer, initialGrant };
+  const credential = {
+    ...request,
+    grantId: initialGrant.state.id,
+    entitlements: initialGrant.state.permissions,
+  };
+  const authority = new DelegatedAuthorization([resource]);
+  const evaluate = (
+    overrides: Partial<
+      Parameters<DelegatedAuthorization["evaluateAdmission"]>[1]
+    > = {},
+  ) =>
+    authority.evaluateAdmission(writer, {
+      credential,
+      intendedResourceId: resource.id,
+      permission: "read",
+      scope: ["read", "write"],
+      ...overrides,
+    });
+  return {
+    application,
+    request,
+    writer,
+    initialGrant,
+    client,
+    credential,
+    evaluate,
+  };
 }
+
+it("derives the advisory permission from the same token and grant evaluation as admission", async () => {
+  const { evaluate, writer, request } = fixture();
+  expect(await evaluate({ advisoryPermission: "write" })).toEqual({
+    decision: {
+      success: true,
+      value: { accountId: request.accountId, advisoryPermissionGranted: true },
+    },
+    subjectId: request.accountId,
+  });
+  expect(writer.eligibleAccount).toHaveBeenCalledTimes(1);
+  expect(writer.client).toHaveBeenCalledTimes(1);
+  expect(writer.grant).toHaveBeenCalledTimes(1);
+  expect(
+    (await evaluate({ advisoryPermission: "write", scope: ["read"] })).decision,
+  ).toEqual({
+    success: true,
+    value: { accountId: request.accountId, advisoryPermissionGranted: false },
+  });
+});
+
+it("classifies empty effective scope by authority and current consent policy", async () => {
+  const { evaluate, credential, request } = fixture();
+  expect(await evaluate({ permission: "write", scope: [] })).toEqual({
+    decision: {
+      success: false,
+      error: {
+        code: "delegated_authorization.insufficient_permission",
+        recoveryPermission: "write",
+      },
+    },
+    subjectId: request.accountId,
+  });
+  expect((await evaluate({ permission: "other", scope: [] })).decision).toEqual(
+    {
+      success: false,
+      error: { code: "delegated_authorization.insufficient_permission" },
+    },
+  );
+  expect(
+    await evaluate({
+      credential: { ...credential, entitlements: [] },
+      scope: [],
+    }),
+  ).toEqual({
+    decision: {
+      success: false,
+      error: { code: "delegated_authorization.unusable_credential" },
+    },
+  });
+});
+
+it("distinguishes optional entitlement loss from invalid grants and failed dependencies", async () => {
+  const { evaluate, writer, client, initialGrant } = fixture();
+  writer.client.mockResolvedValue(
+    ClientApplication.rehydrate({
+      ...client.state,
+      policies: [
+        { resourceId: resource.id, required: [], optional: ["write"] },
+      ],
+    }),
+  );
+  writer.grant.mockResolvedValue(
+    initialGrant.withdraw("write", [], new Date()),
+  );
+  expect((await evaluate({ permission: "write" })).decision).toEqual({
+    success: false,
+    error: {
+      code: "delegated_authorization.insufficient_permission",
+      recoveryPermission: "write",
+    },
+  });
+  writer.grant.mockResolvedValue(initialGrant.revoke(new Date()));
+  expect(await evaluate({ permission: "write" })).toEqual({
+    decision: {
+      success: false,
+      error: { code: "delegated_authorization.unusable_credential" },
+    },
+  });
+  const unavailable = new Error("authorization dependency unavailable");
+  writer.grant.mockRejectedValue(unavailable);
+  await expect(evaluate()).rejects.toBe(unavailable);
+});
 
 it("projects recognized permissions and gives a read-only family without shrinking the grant", async () => {
   const f = fixture();

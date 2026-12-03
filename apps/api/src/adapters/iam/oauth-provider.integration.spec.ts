@@ -9,12 +9,17 @@ import { once } from "node:events";
 import { request as httpRequest } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 
-import type { SecurityEventRecorder } from "@architecture/iam/application";
+import {
+  DelegatedAuthorization,
+  type SecurityEventRecorder,
+} from "@architecture/iam/application";
 import {
   ClientApplication,
+  type ProtectedResource,
   SessionEntity,
   UserIdentifierValueObject,
 } from "@architecture/iam/domain";
+import { NodemailerEmailSenderAdapter } from "@architecture/iam-email-nodemailer";
 import {
   type IamDatabase,
   KyselyAccountDeletionAdapter,
@@ -26,7 +31,18 @@ import {
   KyselyOutboxWriterAdapter,
   type MessagingDatabase,
 } from "@architecture/messaging-persistence-kysely";
-import fastify, { type FastifyInstance } from "fastify";
+import {
+  GetNotificationPreferencesUseCase,
+  UpdateNotificationPreferenceUseCase,
+} from "@architecture/notifications/application";
+import {
+  KyselyNotificationPreferenceRepositoryAdapter,
+  type NotificationDatabase,
+} from "@architecture/notifications-persistence-kysely";
+import fastify, {
+  type FastifyInstance,
+  type FastifyPluginCallback,
+} from "fastify";
 import { Redis } from "ioredis";
 import { Kysely, PostgresDialect, sql } from "kysely";
 import { Migrator } from "kysely/migration";
@@ -34,16 +50,25 @@ import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
+import { buildMcpRoutes } from "#adapters/mcp/mcp.routes";
+import { createMcpResource } from "#adapters/mcp/mcp-resource";
+import { buildMcpTools } from "#adapters/mcp/mcp-tools";
 import { authPlugin } from "#app/auth";
 import { getAllMigrations } from "#app/scripts/migrations.provider";
+import type { AppDatabase } from "#composition-root/database.module";
+import { buildIamModule } from "#composition-root/iam.module";
+import { loadMcpOptions, mcpPath } from "#config/mcp.config";
 import type { OAuthOptions } from "#config/oauth.config";
 
 /* eslint-disable no-restricted-imports -- Share the test-only fixture without adding a runtime package import. */
 import { buildManualOAuthClient } from "../../../test/manual-oauth/client.js";
 import resource from "../../../test/manual-oauth/resource.json" with { type: "json" };
-/* eslint-enable no-restricted-imports */
 import { buildOAuthRoutes } from "./oauth.routes.js";
-import { createOAuthProvider, type OAuthProvider } from "./oauth-provider.js";
+import {
+  createOAuthProvider,
+  type OAuthProvider,
+  oauthRequestBudget,
+} from "./oauth-provider.js";
 
 const databaseUrl = process.env["IAM_INTEGRATION_DATABASE_URL"];
 const redisUrl = process.env["IAM_INTEGRATION_REDIS_URL"];
@@ -60,7 +85,7 @@ describe.skipIf(!databaseUrl || !redisUrl)(
   () => {
     const name = `iam_refactor_test_oauth_${randomUUID().replaceAll("-", "")}`;
     let admin: Pool;
-    let db: Kysely<IamDatabase & MessagingDatabase>;
+    let db: Kysely<AppDatabase>;
     let redis: Redis;
     let sessions: RedisSessionAdapter;
     let store: KyselyDelegatedAuthorizationAdapter;
@@ -88,11 +113,15 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       trustProxy: false,
     };
 
-    async function start(options: OAuthOptions) {
-      const oauth = createOAuthProvider(options, store, sessions, [resource], {
+    async function start(
+      options: OAuthOptions,
+      resources: readonly ProtectedResource[] = [resource],
+      routes?: (oauth: OAuthProvider) => FastifyPluginCallback,
+    ) {
+      const oauth = createOAuthProvider(options, store, sessions, resources, {
         record,
       });
-      const app = fastify({ logger: false });
+      const app = fastify({ logger: false, trustProxy: options.trustProxy });
       hosts.push(app);
       await app.register(authPlugin, {
         resolveSession: {
@@ -104,8 +133,11 @@ describe.skipIf(!databaseUrl || !redisUrl)(
         sessionCookieName: "sid",
       });
       await app.register(buildOAuthRoutes(oauth, { record }));
+      if (routes) {
+        await app.register(routes(oauth));
+      }
       const address = await app.listen({ port: 0, host: "127.0.0.1" });
-      return { oauth, address };
+      return { oauth, address, app };
     }
 
     async function startPeer() {
@@ -209,7 +241,11 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       }
     });
 
-    async function fixture() {
+    async function fixture(
+      required = ["read"],
+      optional = ["write"],
+      targetResource = resource.id,
+    ) {
       const userId = UserIdentifierValueObject.generate();
       const accountId = userId.value;
       const created = ClientApplication.register(
@@ -239,9 +275,7 @@ describe.skipIf(!databaseUrl || !redisUrl)(
         enabled: true,
         revision: 1,
         redirectUris: [redirect],
-        policies: [
-          { resourceId: resource.id, required: ["read"], optional: ["write"] },
-        ],
+        policies: [{ resourceId: targetResource, required, optional }],
       });
       await store.write(null, (writer) => writer.saveClient(client, accountId));
       async function newSession() {
@@ -256,7 +290,14 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       return { accountId, client, sid: await newSession(), newSession };
     }
 
-    function browser(sid?: string) {
+    function forwardedTls(publicIssuer: string): Record<string, string> {
+      const url = new URL(publicIssuer);
+      return url.protocol === "https:"
+        ? { host: url.host, "x-forwarded-proto": "https" }
+        : {};
+    }
+
+    function browser(sid?: string, server = runtime) {
       const cookies = new Map<string, string>();
       const scopedCookies = new Map<string, Map<string, string>>();
       if (sid) {
@@ -264,8 +305,12 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       }
       return {
         cookies,
-        async request(location: string, body?: object, origin = issuer) {
-          const url = new URL(location, issuer);
+        async request(
+          location: string,
+          body?: object,
+          origin = server.oauth.issuer,
+        ) {
+          const url = new URL(location, server.oauth.issuer);
           if (/^\/oauth\/consent\/[A-Za-z0-9_-]+$/u.test(url.pathname)) {
             url.pathname += "/decision";
           }
@@ -279,11 +324,12 @@ describe.skipIf(!databaseUrl || !redisUrl)(
             }
           }
           const response = await fetch(
-            runtime.address + url.pathname + url.search,
+            server.address + url.pathname + url.search,
             {
               redirect: "manual",
               method: body ? "POST" : "GET",
               headers: {
+                ...forwardedTls(server.oauth.issuer),
                 cookie: cookiePairs
                   .map(([key, value]) => `${key}=${value}`)
                   .join("; "),
@@ -327,15 +373,19 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       expect(typeof body.location).toBe("string");
       return body.location;
     }
-    function authorization(clientId: string) {
+    function authorization(
+      clientId: string,
+      targetResource = resource.uri,
+      scope = "read write",
+    ) {
       return (
         "/auth?" +
         new URLSearchParams({
           client_id: clientId,
           response_type: "code",
           redirect_uri: redirect,
-          scope: "read write",
-          resource: resource.uri,
+          scope,
+          resource: targetResource,
           code_challenge: challenge,
           code_challenge_method: "S256",
           state: "test-state",
@@ -473,10 +523,17 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       return code ?? "";
     }
 
-    function token(data: Record<string, string>, address = runtime.address) {
+    function token(
+      data: Record<string, string>,
+      address = runtime.address,
+      publicIssuer = issuer,
+    ) {
       return fetch(address + "/token", {
         method: "POST",
-        headers: { "content-type": "application/x-www-form-urlencoded" },
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          ...forwardedTls(publicIssuer),
+        },
         body: new URLSearchParams({ resource: resource.uri, ...data }),
       });
     }
@@ -520,6 +577,426 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       });
     }
 
+    function admitResource(
+      tokenValue: string | undefined,
+      permission: string,
+      overrides: Partial<Parameters<OAuthProvider["admitResource"]>[0]> = {},
+    ) {
+      return runtime.oauth.admitResource({
+        token: tokenValue,
+        resourceId: resource.id,
+        permission,
+        deadline: performance.now() + 3_000,
+        ...overrides,
+      });
+    }
+
+    it("projects and mutates only the admitted account through OAuth and persisted MCP tools", async () => {
+      const publicIssuer = "https://mcp.example.test";
+      const mcp = createMcpResource(publicIssuer + mcpPath);
+      const oauthOptions = { ...keys, issuer: publicIssuer, trustProxy: true };
+      const options = loadMcpOptions(
+        JSON.stringify({
+          enabled: true,
+          resource: mcp.uri,
+          trustedProxyAddress: "127.0.0.1",
+        }),
+        oauthOptions,
+      );
+      if (!options) {
+        throw new Error("Expected test MCP configuration");
+      }
+      const { iam } = await buildIamModule(
+        db,
+        redis,
+        new NodemailerEmailSenderAdapter(
+          "localhost",
+          1025,
+          "",
+          "",
+          "test@example.test",
+          "http://localhost/verify",
+        ),
+        new KyselyOutboxWriterAdapter(
+          db.$pickTables<keyof MessagingDatabase>(),
+        ),
+        { exportFor: vi.fn() },
+        { accept: vi.fn() },
+        {
+          encryptionKey: "mcp-integration-test-key",
+          recoveryUrl: "http://localhost/recovery",
+          deletionCancellationUrl: "http://localhost/cancellation",
+        },
+      );
+      const preferences = new KyselyNotificationPreferenceRepositoryAdapter(
+        db.$pickTables<keyof NotificationDatabase>(),
+      );
+      const tools = buildMcpTools(iam.accounts.getCurrentAccount, {
+        getPreferences: new GetNotificationPreferencesUseCase(preferences),
+        updatePreference: new UpdateNotificationPreferenceUseCase(preferences),
+      });
+      const server = await start(oauthOptions, [mcp], (oauth) =>
+        buildMcpRoutes(options, oauth.admitResource, oauthRequestBudget, tools),
+      );
+      const read = "notifications.preferences.read";
+      const accountRead = "account.read";
+      const write = "notifications.preferences.write";
+      const available = [read, accountRead, write];
+      const alice = await fixture([read], [accountRead, write], mcp.id);
+      const bob = await fixture([read], [accountRead, write], mcp.id);
+      const date = new Date("2026-11-29T12:34:56.000Z");
+      const email = "synthetic-alice-private@example.test";
+      await db
+        .updateTable("iam_users")
+        .set({ created_at: date })
+        .where("id", "=", alice.accountId)
+        .execute();
+      await db
+        .insertInto("iam_login_identities")
+        .values({
+          id: randomUUID(),
+          user_id: alice.accountId,
+          kind: "email",
+          normalized_value: email,
+          verification_status: "verified",
+          verified_at: date,
+          created_at: date,
+          updated_at: date,
+        })
+        .execute();
+
+      async function issue(
+        owner: typeof alice,
+        requested: string[],
+        selected: string[],
+      ) {
+        const publicId = owner.client.state.publicId;
+        const user = browser(owner.sid.value, server);
+        const code = await approve(
+          user,
+          await prompt(
+            publicId,
+            user,
+            authorization(publicId, mcp.uri, requested.join(" ")),
+          ),
+          selected,
+        );
+        return tokens(
+          await token(
+            {
+              resource: mcp.uri,
+              client_id: publicId,
+              grant_type: "authorization_code",
+              code,
+              code_verifier: verifier,
+              redirect_uri: redirect,
+            },
+            server.address,
+            publicIssuer,
+          ),
+        );
+      }
+      const partial = await issue(alice, available, [read]);
+      const bobWithWrite = await issue(bob, [read, write], [read, write]);
+      expect(partial.scope).toBe(read);
+      expect(bobWithWrite.scope.split(" ").sort()).toEqual([read, write]);
+      const call = (credential: string, name: string, args?: unknown) =>
+        server.app.inject({
+          method: "POST",
+          url: mcpPath,
+          remoteAddress: "127.0.0.1",
+          headers: {
+            ...forwardedTls(publicIssuer),
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            authorization: `Bearer ${credential}`,
+          },
+          payload: {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name, arguments: args },
+          },
+        });
+      const readTool = "get_notification_preferences";
+      const writeTool = "set_notification_preference";
+      const readView = (response: { statusCode: number; body: string }) => {
+        expect(response.statusCode).toBe(200);
+        return z
+          .object({
+            result: z.object({
+              structuredContent: z.record(z.string(), z.unknown()),
+            }),
+          })
+          .parse(
+            JSON.parse(
+              /^data: (\{.*\})$/mu.exec(response.body)?.[1] ?? response.body,
+            ),
+          ).result.structuredContent;
+      };
+      const defaults = [
+        { channel: "email", enabled: true },
+        { channel: "slack", enabled: true },
+        { channel: "sms", enabled: true },
+      ];
+      expect(readView(await call(partial.access_token, readTool))).toEqual({
+        canChange: false,
+        preferences: defaults,
+      });
+      record.mockClear();
+      const denied = await call(partial.access_token, "get_my_account");
+      expect(denied.statusCode).toBe(403);
+      expect(denied.headers["www-authenticate"]).toContain(
+        'error="insufficient_scope", scope="account.read"',
+      );
+      expect(record).toHaveBeenCalledExactlyOnceWith(
+        "iam.delegated-authorization-denied",
+        "denied",
+        {
+          actorType: "user",
+          actorId: alice.accountId,
+          subjectId: alice.accountId,
+        },
+        { reason: "resource_admission_denied" },
+      );
+      const desired = { channel: "email", enabled: false };
+      const deniedWrite = await call(partial.access_token, writeTool, desired);
+      expect(deniedWrite.statusCode).toBe(403);
+      expect(deniedWrite.headers["www-authenticate"]).toContain(
+        `scope="${write}"`,
+      );
+      expect(await preferences.listForRecipient(alice.accountId)).toEqual([]);
+      const extended = await issue(
+        alice,
+        [read, accountRead],
+        [read, accountRead],
+      );
+      expect(extended.scope.split(" ").sort()).toEqual([accountRead, read]);
+      const summary = await call(extended.access_token, "get_my_account");
+      expect(readView(summary)).toEqual({
+        identifier: "••••@••••",
+        emailVerified: true,
+        creationDate: "2026-11-29",
+      });
+      for (const sensitive of [
+        email,
+        alice.accountId,
+        date.toISOString(),
+        extended.access_token,
+      ]) {
+        expect(summary.body).not.toContain(sensitive);
+      }
+      expect(
+        (await call(extended.access_token, writeTool, desired)).statusCode,
+      ).toBe(403);
+      expect(
+        (await call(bobWithWrite.access_token, "get_my_account")).statusCode,
+      ).toBe(403);
+      record.mockClear();
+      const bobRead = await call(bobWithWrite.access_token, readTool);
+      expect(readView(bobRead)).toEqual({
+        canChange: true,
+        preferences: defaults,
+      });
+      expect(bobRead.body).toContain("Mandatory security notifications");
+      const changed = await call(bobWithWrite.access_token, writeTool, desired);
+      expect(readView(changed)).toEqual(desired);
+      const saved = await preferences.find(bob.accountId, "email");
+      expect(saved?.enabled).toBe(false);
+      expect(
+        readView(await call(bobWithWrite.access_token, writeTool, desired)),
+      ).toEqual(desired);
+      expect(await preferences.find(bob.accountId, "email")).toEqual(saved);
+      expect(readView(await call(bobWithWrite.access_token, readTool))).toEqual(
+        {
+          canChange: true,
+          preferences: [desired, ...defaults.slice(1)],
+        },
+      );
+      expect(readView(await call(extended.access_token, readTool))).toEqual({
+        canChange: false,
+        preferences: defaults,
+      });
+      expect(record).not.toHaveBeenCalled();
+      await store.write(bob.accountId, (writer) =>
+        writer.revokeAccountGrants(bob.accountId),
+      );
+      const revoked = await call(bobWithWrite.access_token, writeTool, {
+        ...desired,
+        enabled: true,
+      });
+      expect(revoked.statusCode).toBe(401);
+      expect(revoked.headers["www-authenticate"]).toContain(
+        `error="invalid_token", scope="${read}"`,
+      );
+      expect(await preferences.find(bob.accountId, "email")).toEqual(saved);
+    });
+
+    it("classifies real OAuth admissions, evaluates legacy callers once and records only safe denial evidence", async () => {
+      const { accountId, sid, client } = await fixture();
+      const user = browser(sid.value);
+      const id = client.state.publicId;
+      const code = await approve(user, await prompt(id, user), ["read"]);
+      const issued = await tokens(await exchange(id, code));
+      await sessions.delete(sid);
+      record.mockClear();
+
+      expect(
+        await admitResource(issued.access_token, "read", {
+          advisoryPermission: "write",
+        }),
+      ).toEqual({
+        success: true,
+        value: { accountId, advisoryPermissionGranted: false },
+      });
+      expect(record).not.toHaveBeenCalled();
+      expect(await admitResource(issued.access_token, "write")).toEqual({
+        success: false,
+        error: {
+          code: "delegated_authorization.insufficient_permission",
+          recoveryPermission: "write",
+        },
+      });
+      expect(record).toHaveBeenCalledExactlyOnceWith(
+        "iam.delegated-authorization-denied",
+        "denied",
+        { actorType: "user", actorId: accountId, subjectId: accountId },
+        { reason: "resource_admission_denied" },
+      );
+      record.mockClear();
+      expect(await admitResource(issued.access_token, "other")).toEqual({
+        success: false,
+        error: { code: "delegated_authorization.insufficient_permission" },
+      });
+      expect(await admitResource(undefined, "read")).toEqual({
+        success: false,
+        error: { code: "delegated_authorization.missing_credential" },
+      });
+      expect(await admitResource(issued.refresh_token, "read")).toEqual({
+        success: false,
+        error: { code: "delegated_authorization.unusable_credential" },
+      });
+      expect(
+        await admitResource(issued.access_token, "read", {
+          resourceId: "different-resource",
+        }),
+      ).toEqual({
+        success: false,
+        error: { code: "delegated_authorization.unusable_credential" },
+      });
+      expect(record.mock.calls.map(([, , actor]) => actor)).toEqual([
+        { actorType: "user", actorId: accountId, subjectId: accountId },
+        { actorType: "anonymous" },
+        { actorType: "anonymous" },
+        { actorType: "user", actorId: accountId, subjectId: accountId },
+      ]);
+
+      const evaluate = vi.spyOn(
+        DelegatedAuthorization.prototype,
+        "evaluateAdmission",
+      );
+      const protocolEntitlements = vi.spyOn(
+        DelegatedAuthorization.prototype,
+        "currentEntitlements",
+      );
+      try {
+        record.mockClear();
+        expect(
+          await admit(runtime.oauth, issued.access_token, "write"),
+        ).toBeUndefined();
+        expect(evaluate).toHaveBeenCalledTimes(1);
+        expect(protocolEntitlements).not.toHaveBeenCalled();
+        expect(record).toHaveBeenCalledTimes(1);
+        expect(await admit(runtime.oauth, issued.access_token, "read")).toEqual(
+          { accountId },
+        );
+      } finally {
+        evaluate.mockRestore();
+        protocolEntitlements.mockRestore();
+      }
+    });
+
+    it("only offers recovery for an empty effective scope while the grant and required entitlements remain valid", async () => {
+      const { accountId, sid, client } = await fixture([], ["read", "write"]);
+      const user = browser(sid.value);
+      const id = client.state.publicId;
+      const code = await approve(user, await prompt(id, user), ["write"]);
+      const issued = await tokens(await exchange(id, code));
+      await store.write(accountId, async (writer) => {
+        const grant = await writer.activeGrant({
+          accountId,
+          clientId: client.state.id,
+          resourceId: resource.id,
+        });
+        if (!grant) {
+          throw new Error("Missing fixture grant");
+        }
+        await writer.saveGrantRestriction(
+          grant.withdraw("write", [], new Date()),
+          {
+            permission: "write",
+          },
+        );
+      });
+      expect(await admitResource(issued.access_token, "read")).toEqual({
+        success: false,
+        error: {
+          code: "delegated_authorization.insufficient_permission",
+          recoveryPermission: "read",
+        },
+      });
+      await store.write(accountId, (writer) =>
+        writer.revokeAccountGrants(accountId),
+      );
+      expect(await admitResource(issued.access_token, "read")).toEqual({
+        success: false,
+        error: { code: "delegated_authorization.unusable_credential" },
+      });
+    });
+
+    it("refuses a surviving optional entitlement when its required generation is no longer current", async () => {
+      const { accountId, sid, client } = await fixture();
+      const user = browser(sid.value);
+      const id = client.state.publicId;
+      const code = await approve(user, await prompt(id, user));
+      const issued = await tokens(await exchange(id, code));
+      const grant = await store.read((reader) =>
+        reader.activeGrant({
+          accountId,
+          clientId: client.state.id,
+          resourceId: resource.id,
+        }),
+      );
+      if (!grant) {
+        throw new Error("Missing fixture grant");
+      }
+      // Isolate required-generation loss while retaining the optional grant and provider family.
+      await db
+        .updateTable("iam_delegated_grants")
+        .set({
+          permissions: JSON.stringify(
+            grant.state.permissions.map((permission) =>
+              permission.code === "read"
+                ? { ...permission, generation: randomUUID() }
+                : permission,
+            ),
+          ),
+        })
+        .where("id", "=", grant.state.id)
+        .execute();
+      record.mockClear();
+      expect(await admitResource(issued.access_token, "write")).toEqual({
+        success: false,
+        error: { code: "delegated_authorization.unusable_credential" },
+      });
+      expect(record).toHaveBeenCalledExactlyOnceWith(
+        "iam.delegated-authorization-denied",
+        "denied",
+        { actorType: "anonymous" },
+        { reason: "resource_admission_denied" },
+      );
+    });
+
     it("validates discovery, admission, authorization inputs and browser session binding", async () => {
       const { sid, client, newSession } = await fixture();
       const user = browser();
@@ -529,15 +1006,39 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       expect(
         (await user.request("/.well-known/oauth-authorization-server")).status,
       ).toBe(200);
-      expect(
-        (
-          await user.request(
-            authorization(client.state.publicId) +
-              "&resource=https://other.example.test",
-          )
-        ).status,
-      ).toBe(400);
-      const initial = await user.request(authorization(client.state.publicId));
+      const requested = authorization(client.state.publicId);
+      for (const duplicate of [
+        "&resource=https://other.example.test",
+        "&resource=",
+        "&%73cope=account.read",
+        "&response_mode=&response_mode=query",
+        "&state=first&state=second",
+      ]) {
+        const rejected = await user.request(requested + duplicate);
+        expect(rejected.status).toBe(400);
+        expect(await rejected.json()).toEqual({ error: "invalid_request" });
+        expect(location(rejected)).toBe("");
+      }
+      for (const [name, value] of [
+        ["scope", ""],
+        ["resource", ""],
+        ["response_type", "token"],
+        ["response_mode", "fragment"],
+        ["code_challenge_method", "plain"],
+        ["code_challenge", "invalid"],
+      ] as const) {
+        const invalid = new URL(requested, issuer);
+        invalid.searchParams.set(name, value);
+        const rejected = await user.request(invalid.pathname + invalid.search);
+        expect(rejected.status).toBe(400);
+        expect(await rejected.json()).toEqual({ error: "invalid_request" });
+        expect(location(rejected)).toBe("");
+      }
+      const initial = await user.request(
+        requested +
+          "&ui_locales=fr-CA+fr&ui_locales=en&future_hint=example&future_hint=&response_mode=&request=ignored&prompt=none",
+      );
+      expect(initial.status).toBe(303);
       const loginPath = location(initial);
       expect(await continuation(await user.request(loginPath))).toMatch(
         /^\/signin\?continue=/u,
@@ -618,9 +1119,6 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       const other = (await fixture()).client;
       const user = browser(sid.value);
       const requested = authorization(client.state.publicId);
-      expect(
-        (await user.request(requested + "&required_permissions=write")).status,
-      ).toBe(400);
       const unsupported = new URL(requested, issuer);
       unsupported.searchParams.set("scope", "read write unknown");
       const invalidScope = await user.request(
@@ -631,7 +1129,11 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       expect(scopeError.origin + scopeError.pathname).toBe(redirect);
       expect(scopeError.searchParams.get("error")).toBe("invalid_scope");
       expect(scopeError.searchParams.has("code")).toBe(false);
-      const first = await prompt(client.state.publicId, user);
+      const first = await prompt(
+        client.state.publicId,
+        user,
+        requested + "&required_permissions=write",
+      );
       const second = await prompt(other.state.publicId, user);
       for (const [page, application] of [
         [first, client],
@@ -743,6 +1245,9 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       try {
         await Promise.race([held.promise, blocker]);
         await expect(
+          admitResource(issued.access_token, "read"),
+        ).rejects.toMatchObject({ code: "55P03" });
+        await expect(
           admit(runtime.oauth, issued.access_token, "read"),
         ).rejects.toMatchObject({ code: "55P03" });
         const response = await exchange(client.state.publicId, pendingCode);
@@ -753,6 +1258,12 @@ describe.skipIf(!databaseUrl || !redisUrl)(
         release.resolve(undefined);
         await blocker;
       }
+      await expect(
+        admitResource(issued.access_token, "read", {
+          deadline: performance.now() - 1,
+        }),
+      ).rejects.toThrow();
+      expect(record).not.toHaveBeenCalled();
       expect(
         await admit(runtime.oauth, issued.access_token, "read"),
       ).toBeDefined();
@@ -855,6 +1366,14 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       const publicId = client.state.publicId;
       const code = await approve(user, await prompt(publicId, user));
       const initial = await tokens(await exchange(publicId, code));
+      expect(
+        await admitResource(initial.access_token, "read", {
+          advisoryPermission: "write",
+        }),
+      ).toEqual({
+        success: true,
+        value: { accountId, advisoryPermissionGranted: true },
+      });
       const grantId = await store.write(accountId, async (writer) => {
         const grant = await writer.activeGrant({
           accountId,
@@ -873,6 +1392,21 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       expect(
         await admit(runtime.oauth, initial.access_token, "write"),
       ).toBeUndefined();
+      expect(
+        await admitResource(initial.access_token, "read", {
+          advisoryPermission: "write",
+        }),
+      ).toEqual({
+        success: true,
+        value: { accountId, advisoryPermissionGranted: false },
+      });
+      expect(await admitResource(initial.access_token, "write")).toEqual({
+        success: false,
+        error: {
+          code: "delegated_authorization.insufficient_permission",
+          recoveryPermission: "write",
+        },
+      });
       await approve(user, await prompt(publicId, user));
       expect(
         await admit(runtime.oauth, initial.access_token, "write"),

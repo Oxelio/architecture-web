@@ -15,6 +15,10 @@ RUN pnpm install --frozen-lockfile
 
 COPY . .
 
+# Serve browser API calls through the same origin as the Web image.
+ARG VITE_API_BASE_URL=/v1
+ENV VITE_API_BASE_URL=${VITE_API_BASE_URL}
+
 RUN pnpm --filter web run build
 
 FROM nginx:1.31.3-alpine3.24-slim AS production

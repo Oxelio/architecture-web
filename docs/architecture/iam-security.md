@@ -65,6 +65,12 @@ and IAM freshness state. The credential family records the grant, resource and
 approved permission generations. Provider credentials are opaque. The adapter
 uses keyed lookup digests and encrypts persisted provider payloads.
 
+The authorization endpoint ignores unsupported query parameters, including
+repetitions, and treats a single empty value as omitted. Recognized parameters
+are single-valued, including the single-resource indicator and PKCE fields.
+Duplicate recognized parameters are rejected before provider dispatch. The
+endpoint retains its fixed code and query response profile.
+
 Protocol writes and invalidation take the existing administrative-access
 fence exclusively before the applicable account and subordinate locks.
 Connected-application reads and final resource admission use the shared
