@@ -303,6 +303,69 @@ describe("MCP Streamable HTTP", () => {
     expect(execute).toHaveBeenCalledOnce();
   });
 
+  it("normalizes explicit Accept types and rejects unacceptable formats", async () => {
+    const { post, admit, execute } = await fixture();
+    const accepted = await post("tools/list", undefined, {
+      accept: "Application/JSON; q=1, Text/Event-Stream; Q=0.1",
+    });
+    expect(accepted.statusCode).toBe(200);
+    for (const accept of [
+      "application/json;q=0, text/event-stream",
+      "application/json, text/event-stream; q=0.000",
+      "*/*",
+    ]) {
+      const rejected = await post("tools/list", undefined, { accept });
+      expect(rejected.statusCode).toBe(406);
+    }
+    expect(admit).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("retains safe protocol negotiation errors without dispatch", async () => {
+    const { post, admit, execute } = await fixture();
+    const unsupported = "2099-01-01";
+    const version = "2026-07-28";
+    const meta = {
+      [PROTOCOL_VERSION_META_KEY]: unsupported,
+      [CLIENT_INFO_META_KEY]: initialized.clientInfo,
+      [CLIENT_CAPABILITIES_META_KEY]: {},
+    };
+    const refusal = await post(
+      "server/discover",
+      { _meta: meta },
+      {
+        "mcp-method": "server/discover",
+        "mcp-protocol-version": unsupported,
+      },
+    );
+    expect(refusal.statusCode).toBe(400);
+    expect(rpcBody(refusal)).toMatchObject({
+      id: 1,
+      error: {
+        code: -32022,
+        data: {
+          supported: expect.arrayContaining([version]),
+          requested: unsupported,
+        },
+      },
+    });
+
+    const unknown = await post(
+      "unknown/method",
+      {
+        _meta: { ...meta, [PROTOCOL_VERSION_META_KEY]: version },
+      },
+      {
+        "mcp-method": "unknown/method",
+        "mcp-protocol-version": version,
+      },
+    );
+    expect(unknown.statusCode).toBe(404);
+    expect(rpcBody(unknown)).toMatchObject({ id: 1, error: { code: -32601 } });
+    expect(admit).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+  });
+
   it("re-admits each valid call and forwards only the actor, advisory result, and one deadline", async () => {
     const { admit, execute, post } = await fixture();
     const trustedValue = {
@@ -513,6 +576,9 @@ describe("MCP Streamable HTTP", () => {
       expect(result.statusCode).toBe(400);
       expect(result.headers["www-authenticate"]).toBeUndefined();
       expect(result.body).not.toContain("private-canary");
+      if ("mcp-method" in invalid || "mcp-name" in invalid) {
+        expect(rpcBody(result)).toMatchObject({ error: { code: -32020 } });
+      }
     }
     const missingName = await post(
       "tools/call",

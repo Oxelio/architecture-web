@@ -34,8 +34,16 @@ import {
 } from "./mcp-resource.js";
 
 const bodyLimit = 32 * 1024;
+const streamableAccept = "application/json, text/event-stream";
+const protocolVersion = z.string().regex(/^\d{4}-\d{2}-\d{2}$/u);
+const versionErrorData = z.object({
+  supported: z.array(protocolVersion).min(1).max(16),
+  requested: protocolVersion.optional().catch(undefined),
+});
+const sdkClientError = z.object({
+  error: z.object({ code: z.number(), data: z.unknown() }),
+});
 const transportHeaders = [
-  "accept",
   "content-type",
   "mcp-protocol-version",
   "mcp-method",
@@ -187,7 +195,8 @@ function trustedIngress(request: FastifyRequest, options: McpOptions) {
 }
 
 function sdkRequest(request: FastifyRequest, options: McpOptions) {
-  const headers = new Headers();
+  // The route already validated both formats; the legacy SDK matches literals.
+  const headers = new Headers({ accept: streamableAccept });
   for (const name of transportHeaders) {
     const value = request.headers[name];
     if (typeof value === "string") {
@@ -202,12 +211,25 @@ function sdkRequest(request: FastifyRequest, options: McpOptions) {
 }
 
 function acceptsStreamableHttp(accept: string | undefined) {
-  const types = accept
-    ?.split(",")
-    .map((range) => range.split(";", 1)[0]?.trim());
-  return (
-    types?.includes("application/json") && types.includes("text/event-stream")
+  const types = new Set(
+    accept?.split(",").flatMap((range) => {
+      const [type, ...parameters] = range.toLowerCase().split(";");
+      const weights = parameters
+        .map((parameter) => parameter.trim())
+        .filter((parameter) => /^q\s*=/u.test(parameter));
+      const [weight] = weights;
+      const quality = weight?.split("=", 2)[1]?.trim() ?? "1";
+      if (
+        weights.length > 1 ||
+        !/^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/u.test(quality) ||
+        Number(quality) === 0
+      ) {
+        return [];
+      }
+      return type === undefined ? [] : [type.trim()];
+    }),
   );
+  return types.has("application/json") && types.has("text/event-stream");
 }
 
 function createProtocolServer(
@@ -248,6 +270,58 @@ function createProtocolServer(
   return server;
 }
 
+async function replyWithSdkFailure(
+  response: Response,
+  reply: FastifyReply,
+  id: RequestId | null = null,
+) {
+  if (
+    response.status === 400 &&
+    isJsonContentType(response.headers.get("content-type") ?? undefined)
+  ) {
+    const parsed = sdkClientError.safeParse(
+      await response.json().catch(() => undefined),
+    );
+    if (reply.sent || reply.raw.destroyed) {
+      return reply;
+    }
+    const error = parsed.data?.error;
+    // Keep negotiation usable without relaying SDK messages that can echo input.
+    if (error?.code === -32020) {
+      return failure(
+        reply,
+        400,
+        error.code,
+        "MCP request metadata does not match",
+        id,
+      );
+    }
+    if (error?.code === -32022) {
+      const data = versionErrorData.safeParse(error.data);
+      if (data.success) {
+        return reply.code(400).send({
+          jsonrpc: "2.0",
+          id,
+          error: {
+            code: error.code,
+            message: "Unsupported protocol version",
+            data: data.data,
+          },
+        });
+      }
+    }
+  } else {
+    await response.body?.cancel();
+  }
+  return failure(
+    reply,
+    response.status,
+    response.status >= 500 ? -32603 : -32600,
+    response.status >= 500 ? "Internal server error" : "Invalid MCP request",
+    id,
+  );
+}
+
 async function serveProtocol(
   request: FastifyRequest,
   reply: FastifyReply,
@@ -282,14 +356,7 @@ async function serveProtocol(
     return reply;
   }
   if (response.status >= 400) {
-    await response.body?.cancel();
-    return failure(
-      reply,
-      response.status,
-      response.status >= 500 ? -32603 : -32600,
-      response.status >= 500 ? "Internal server error" : "Invalid MCP request",
-      id,
-    );
+    return replyWithSdkFailure(response, reply, id);
   }
   const contentType = response.headers.get("content-type");
   if (contentType) {
@@ -526,7 +593,7 @@ function handlePost(
     !isInitializeRequest(message) &&
     !["server/discover", "tools/call"].includes(method)
   ) {
-    return failure(reply, 400, -32601, "Unknown MCP method", id);
+    return failure(reply, 404, -32601, "Unknown MCP method", id);
   }
   const prepared =
     method === "tools/call"
