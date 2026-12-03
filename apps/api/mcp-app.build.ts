@@ -26,6 +26,7 @@ export default async function buildMcpApp() {
   if (!script) {
     throw new Error("Missing MCP App browser bundle");
   }
+  const safeScript = script.replaceAll(/<\/script/giu, String.raw`<\/script`);
   const html = `<!doctype html>
 <html lang="fr">
 <head>
@@ -49,7 +50,7 @@ export default async function buildMcpApp() {
 </head>
 <body>
   <div id="root"></div>
-  <script>${script.replaceAll(/<\/script/giu, "<\\/script")}</script>
+  <script>${safeScript}</script>
 </body>
 </html>
 `;
