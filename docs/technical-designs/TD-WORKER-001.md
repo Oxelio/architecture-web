@@ -139,6 +139,36 @@ secrets. Verify the actual runtime dependency closure and Docker output;
 remove obsolete dependencies and composition exports from the API. Provider
 delivery remains separate from IAM direct mail.
 
+### Composition inventory and routing completeness
+
+The direct production dependency set is IAM, Messaging, Audit and Notifications
+public application surfaces; their four Kysely persistence packages; the three
+Notifications delivery adapters; Node runtime configuration, PostgreSQL and
+Kysely. The existing IAM persistence manifest depends on IAM, Messaging and
+Kysely, not Redis or the OAuth provider. Existing core and adapter exports may
+bring additional internal transitive dependencies: verify the final manifest,
+lockfile and deployed production tree rather than assume tree shaking provides
+a security boundary. Do not copy the API manifest.
+
+The interactive Notifications surface needs only the repository and preference
+capabilities. Its asynchronous surface needs the same persistence capabilities,
+the IAM-backed recipient directory and a required, validated delivery set.
+Remove the optional empty-delivery default from the asynchronous composition.
+Migrate the API/MCP consumers and all mocks; reuse the current public
+operation contracts. IAM published policy and erasure readers must be
+constructible without a writer or the complete IAM module. Keep IAM-owned
+queries and parsing shared with the existing write adapters.
+
+The current router returns successfully for a topic with no handler. At Worker
+composition, explicitly verify the three required handler instances and their
+topic coverage against the established event/consumer contracts. Regression
+fixtures must exercise every expected handler for each known fact, including
+facts handled by both Audit and Notifications, and assert absence of duplicate
+registration. A missing required handler is a composition failure, not a
+successful empty dispatch. Preserve existing behavior for facts that
+legitimately have no consumers; do not globally change unknown-topic semantics
+or create a new event registry as an independent truth owner.
+
 ## 5. Data and consistency
 
 Keep existing tables, durable records, public event versions and transaction
@@ -247,6 +277,81 @@ ownership on fresh and existing volumes, is a required design-closure input
 before Readiness. Do not assume the current Compose bootstrap superuser
 provides adequate isolation.
 
+### Query-derived Worker grant specification
+
+Use a dedicated login role, provisioned by the authorized database preparation
+identity. The Worker has no membership in the owner or API role, no grant
+option, no elevated role attributes, and no ownership of tables or schemas.
+Grant CONNECT and required schema USAGE, not CREATE. Check effective inherited
+and PUBLIC grants, including database TEMP and schema CREATE privileges;
+remove any privilege that would let the Worker bypass the boundary without
+breaking legitimate operator access. Use qualified schema selection or a
+controlled search path. Do not create credentials in migrations or commit
+passwords. Provision the login secret from deployment configuration.
+
+The following grants derive from current adapters and are the target minimum
+for the existing table layout. SELECT ALL means the current SQL explicitly
+reads all columns; it does not mean unrestricted access to the schema.
+
+| Table | SELECT | INSERT | UPDATE | DELETE |
+| --- | --- | --- | --- | --- |
+| iam_users | id, role, status | — | — | — |
+| iam_login_identities | user_id, kind, verification_status, normalized_value | — | — | — |
+| iam_security_config_revisions | All current columns used by readPublished | — | — | — |
+| iam_account_erasure_evidence | subject_key | — | — | — |
+| messaging_outbox | All | — | status, attempts, available_at, claimed_at, claim_token, published_at, last_error | — |
+| audit_events | All | Current append columns | actor_id, subject_id, metadata, correlation_id, client | Yes |
+| audit_deleted_subjects | reference, expires_at | reference, expires_at | — | Yes |
+| notification_consumptions | source_event_id (consumed_at only if needed for diagnostics) | source_event_id, consumed_at | — | — |
+| notifications | Columns used by send snapshot and diagnostics | Current intake columns | — | — |
+| notification_deliveries | Current claim, eligibility and send-snapshot columns | Current intake columns | status, suppression_reason, attempts, available_at, claimed_at, claim_token, sent_at, last_error, destination, unresolved_eligibility_checks, processing_phase, last_provider_outcome | — |
+| notification_preferences | All current columns used by find | — | — | — |
+
+The source evidence is the IAM
+[recipient reader](../../packages/adapters/iam/persistence-kysely/src/adapters/kysely-user.adapter.ts),
+[erasure reader](../../packages/adapters/iam/persistence-kysely/src/adapters/kysely-account-deletion.adapter.ts),
+[configuration reader](../../packages/adapters/iam/persistence-kysely/src/adapters/kysely-security-configuration.adapter.ts),
+[Outbox adapter](../../packages/adapters/messaging/persistence-kysely/src/kysely-outbox.adapter.ts),
+[Audit adapter](../../packages/adapters/audit/persistence-kysely/src/kysely-audit.repository.adapter.ts),
+[Notifications adapter](../../packages/adapters/notifications/persistence-kysely/src/kysely-notification.repository.adapter.ts)
+and [preference adapter](../../packages/adapters/notifications/persistence-kysely/src/kysely-notification-preference.repository.adapter.ts).
+For Notifications use the columns explicitly read by claimDelivery,
+resolveDeliveryEligibility, ownsAuthorizedDelivery and loadSendSnapshot plus
+columns in predicates, RETURNING and update expressions. The Worker never
+calls interactive list/saveState/markRead operations. UUID primary keys and
+current schemas do not require a new sequence grant; inspect the actual
+migration inventory and grant sequence usage only if an actual dependency
+requires it. Permit read-only access to the exact migration metadata needed
+for the startup schema check, not migration lock/write privileges.
+
+PostgreSQL grants alone do not enforce legal-hold predicates, email-only
+identity selection, or column values at INSERT. These are existing application
+and persistence guarantees; do not claim row-level or compromise-proof
+isolation. In particular the Worker can delete Audit rows through its granted
+table capability, but its normal purge must preserve legal holds. More
+restrictive SQL interfaces would be a separate structural decision if needed.
+
+Use existing database owner credentials for the one-shot preparation operation
+on existing volumes; do not transfer ownership or reset migration history
+unnecessarily. For a fresh deployment the preparation/administration identity
+owns schema setup. Provision a separate non-owner API login as well: grant
+existing API runtime operations needed by IAM, OAuth, Messaging producer,
+manual Audit operations and interactive Notifications, not DDL or role
+administration. API privilege closure is not a new bounded-context model;
+verify all existing API/OAuth/MCP paths against that login. Existing owner
+credentials must not remain in either runtime environment. Run preparation
+with exclusive deployment coordination, no concurrent migration/down/reset;
+fail closed on any role, migration, bootstrap or grant verification error.
+Explicitly reconcile grants on each coordinated preparation, including new
+tables/columns; do not grant all future tables to Worker by default.
+
+Before implementation readiness, review this grant inventory; during
+implementation prove each permitted query and forbidden operation using the
+actual restricted roles, fresh and populated disposable databases, and
+effective privilege checks. No executable grant matrix or database test is
+claimed here. Exact SQL quoting and grant statements are local implementation
+details; the target authorization boundary above is not delegated.
+
 ## 8. Processing lifecycle and operations
 
 Preserve one-second Outbox and Notifications polls, hourly Audit retention
@@ -269,15 +374,46 @@ Do not interrupt an admitted send and pretend it never happened. If the
 deadline forces process termination, recover the abandoned claim using its
 existing lease and budget. A run must not continue claiming a full batch
 after shutdown has been requested; use a process-local stop signal at claim
-boundaries if necessary, not a new job framework. Define the actual grace
-and deadline values from current provider and database behavior before
-Readiness; preserve existing authorization deadlines.
+boundaries if necessary, not a new job framework. Use a proposed 60-second graceful drain budget from receipt of the first
+termination signal and a 75-second container stop grace period, leaving time
+for process/resource cleanup. Stop all three schedulers synchronously before
+awaiting active work. Make repeated signals idempotent; if the deadline
+expires, terminate non-successfully and let the database reclaim outstanding
+claims. Do not finalize a claim as unsent merely because shutdown timed out.
+The existing 50-item maximum stays an upper bound per normal poll; add a
+cooperative stop check before each next claim in the two application loops
+without leaking Node process or timer concerns into domain code. A claim
+already in flight is treated as active. Do not use Promise.race alone to
+pretend an SMTP side effect is cancelled.
+
+Existing webhook adapters have a 30-second AbortSignal timeout; Nodemailer
+sets separate 30-second DNS, connection, greeting and socket timeouts. Those
+are not one end-to-end SMTP deadline. Retain the current provider timeouts and
+bound the overall shutdown independently. Preserve the existing five-second
+end-to-end affected-user eligibility budget (including pool acquisition)
+and applicable data-use deadline checks; do not restart an authorization
+budget or introduce a new send cutoff. Forced termination preserves unknown
+provider outcomes and lease recovery. Verify slow SMTP, a blocked database
+operation and an active claim at shutdown with controlled providers.
 
 Start with one Worker replica. Do not assume a scaling SLA or global strict
 ordering. Establish a total PostgreSQL connection budget for API, Worker and
 preparation, with independent pools. Ensure bounded pool acquisition and
-query/provider operations; no busy loops. Determine exact pool sizes and
-shutdown values during design closure using the target deployment profile.
+query/provider operations; no busy loops. For the initial local/demo deployment propose API pool maximum 10 (the
+current pg default), Worker maximum 4 (three loops plus one diagnostic
+connection), preparation maximum 1, with a five-second connection acquisition
+limit. Verify configured PostgreSQL max_connections, reserved connections,
+operator capacity and actual replica count before activation; one API and
+one Worker require at most 14 runtime connections, and one additional
+preparation connection if it is run separately for verification. A two-Worker
+test requires at most 18 runtime connections. These are initial engineering
+defaults, not measured capacity. Use a Worker statement timeout of 30 seconds
+and lock timeout of 5 seconds as initial safety limits, without replacing the
+existing tighter end-to-end eligibility deadline. Treat timeout as technical
+failure under existing retries; do not apply the new Worker limits to API
+OAuth transaction budgets or migration execution. Verify retention and
+erasure cleanup at representative volumes; if a limit repeatedly prevents
+progress, tune under the same correctness requirements rather than skip work.
 
 Detect process exit, persistent poll failures and stalled background progress
 independently of API availability. Provide minimized structured diagnostic
@@ -287,6 +423,52 @@ payloads, credentials or raw provider errors. A process health check alone
 does not prove progress. Reuse existing logging and deployment monitoring
 where sufficient; document operator checks and recovery, without adding a
 monitoring platform as a prerequisite.
+
+For the initial deployment emit a structured heartbeat every 30 seconds
+from the process and per-loop last-success time, active state and consecutive
+failures. Sample queue progress at most every 30 seconds with aggregate
+counts by state and oldest due/pending age; exclude future retry availability
+from actionable backlog. Report terminal counts, not payloads. Treat missing
+heartbeat for 90 seconds, no successful Outbox/Notifications iteration for
+five minutes while due work exists, or no successful Audit purge for two hours
+as initial operator warning thresholds, not product SLAs. Distinguish an idle
+healthy loop from blocked processing and a provider outage. Diagnostics must
+not block the processing loops. Provide a supervised local check based on
+process state and these events; no public HTTP endpoint.
+
+The current OutboxWorker logs the raw exception and OutboxMessageEntity
+persists String(error) in last_error. The new runtime must not carry this
+unbounded diagnostic exposure forward: use a minimized allowlisted failure
+description at the changed dispatch boundary and no raw exception or event
+payload in Worker logs. Preserve retry, settlement and terminal behavior.
+Do not rewrite historical diagnostic records as a side effect of the extraction;
+if remediation of persisted sensitive values is required, route it to the
+privacy owner separately. Test with sentinel credentials and destinations in
+simulated errors, including persisted failure diagnostics.
+
+### Tracked integration surfaces
+
+The workspace glob already includes apps/*; the test runner discovers
+manifests under apps and packages, and Sonar sources/tests already cover both.
+Register Worker test, coverage, build, typecheck and lint scripts so existing
+discovery applies. Both API and Web Dockerfiles explicitly copy the two
+application manifests before frozen install; replace those manifest lists
+consistently in all three images. Verify release planning and combined
+coverage discovery rather than adding a second pipeline.
+
+Update root local-development commands, API migration up/down/reset
+entrypoints and their tests, API composition/server lifecycle/MCP fixtures,
+manual OAuth startup and Compose, the O2 Mailpit harness and MCP spike
+fixture where they rely on API-owned initialization or consumers. Keep
+historical spike rationale; update only executable integrations affected by
+the breaking replacement. Existing real IAM integration suites must prepare
+their disposable schemas explicitly; use restricted Worker credentials in
+new process tests instead of assuming the CI superuser fixture proves
+isolation. Check dev environment examples and deployment guides. The
+repository validation workflow already builds the Web image and runs
+workspace integration tests; add explicit Worker image/startup and restricted
+role evidence in the existing validation flow. This is a focused inventory
+of known references, not proof of the final compilation graph.
 
 ## 9. Cutover and rollback
 
@@ -358,22 +540,29 @@ app and independently versioned releases are unnecessary for this increment.
 A direct SQL query from Notifications into IAM remains contrary to ADR-0011.
 No new broker or generic scheduler.
 
-## 12. Risks and open design-closure inputs
+## 12. Residual risks and design-closure evidence
 
-- Resolve the exact PostgreSQL grant matrix, existing-volume provisioning
-  and positive/negative permission fixtures; do not defer essential isolation.
-- Verify the complete dependency and configuration graph of the resulting
-  Worker, including Audit pseudonymization and every registered handler.
-- Resolve concrete pool limits, provider/query deadlines, bounded shutdown
-  and observable progress checks with the deployment profile.
-- Check every tracked harness, CI/release discovery and migration entrypoint
-  against the clean replacement plan; demonstrate no stale private imports.
-- Verify configuration equivalence and safe rollback against any actual
-  migration/privilege changes. No destructive operation is implied.
+The preceding sections now establish the query-derived privilege target,
+initial resource/lifecycle budgets, provider configuration invariants,
+composition inventory and operational progress checks. These are technical
+proposals under ADR-0014, not new maintainer-approved structural decisions.
 
-These are preparation inputs, not authority to change the accepted target.
-If they require an upstream structural or functional decision, return to its
-owner. The design is not yet a formal Readiness result.
+Residual evidence requirements:
+
+- Real PostgreSQL verification of effective privileges and role provisioning,
+  including migration metadata reads, PUBLIC/inherited grants, existing-volume
+  preservation and all API/OAuth/MCP regression paths.
+- Candidate runtime dependency closure and absence of obsolete code, private
+  app imports and secrets in each image; check final lockfile and harnesses.
+- Representative timeout, shutdown, concurrency and retention evidence;
+  validate initial pool/diagnostic thresholds against actual deployment.
+- Cutover channel equivalence, preservation of pending state and rollback
+  compatibility for the actual migration/grant diff.
+
+Independent design review must assess the privilege boundary, diagnostic
+minimization and proposed budgets before Task Planning. If a necessary
+structural or functional choice is outside the accepted scope, return it to
+its owner. This document does not establish a formal Readiness result.
 
 ## 13. Task-planning inputs
 
