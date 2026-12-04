@@ -69,6 +69,11 @@ for the integrated implementation and activation distinction.
 [ADR-0013](0013-mcp-inbound-adapter-and-runtime-composition.md) records the
 accepted target for MCP adapter placement in the existing Fastify runtime.
 
+[ADR-0014](0014-modular-backend-runtime-composition.md) records the accepted
+modular runtime-composition target for Work #255. It generalizes ADR-0003
+and supersedes only the API-local placement in ADR-0011 for that target.
+The current architecture remains unchanged until implementation is effective.
+
 ## Open decisions
 
 The following topics are not established decisions merely because they are
