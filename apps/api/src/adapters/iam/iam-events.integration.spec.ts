@@ -23,12 +23,12 @@ import {
   UserEntity,
 } from "@architecture/iam/domain";
 import {
+  initializeIamConfiguration,
   KyselyAccountDeletionAdapter,
   KyselyAccountRecipientReader,
   KyselyDelegatedAuthorizationAdapter,
   KyselyDeliveryEligibilityReader,
   KyselyIamUnitOfWorkAdapter,
-  KyselySecurityConfigurationAdapter,
   KyselyUserAdapter,
 } from "@architecture/iam-persistence-kysely";
 import {
@@ -57,6 +57,7 @@ import {
   KyselyNotificationPreferenceRepositoryAdapter,
   KyselyNotificationRepositoryAdapter,
 } from "@architecture/notifications-persistence-kysely";
+import { getAllMigrations } from "@architecture/postgres-runtime";
 import { Kysely, PostgresDialect, sql } from "kysely";
 import { Migrator } from "kysely/migration";
 import { Pool } from "pg";
@@ -71,7 +72,6 @@ import {
 } from "vitest";
 
 import { IamNotificationRecipientDirectoryAdapter } from "#adapters/notifications/iam-notification-recipient-directory.adapter";
-import { getAllMigrations } from "#app/scripts/migrations.provider";
 import type { AppDatabase } from "#composition-root/database.module";
 
 const databaseUrl = process.env["IAM_INTEGRATION_DATABASE_URL"];
@@ -120,10 +120,7 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       // Real deployments initialize a published security policy at composition.
       // This isolated integration database needs the same prerequisite before
       // exercising account deletion through its persistence boundary.
-      await new KyselySecurityConfigurationAdapter(
-        db as never,
-        (transaction) => new KyselyOutboxWriterAdapter(transaction as never),
-      ).initialize();
+      await initializeIamConfiguration(db as never);
     }, 30000);
     afterAll(async () => {
       if (db) {

@@ -1,5 +1,6 @@
 // @file infrastructure/iam/persitence/kysely/src/index.ts
 
+export { initializeIamConfiguration } from "./adapters/initialize-iam-configuration.js";
 export { KyselyAccountDeletionAdapter } from "./adapters/kysely-account-deletion.adapter.js";
 export { KyselyAccountExportAdapter } from "./adapters/kysely-account-export.adapter.js";
 export { KyselyAccountRecipientReader } from "./adapters/kysely-account-recipient-reader.js";

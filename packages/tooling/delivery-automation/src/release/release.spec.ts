@@ -193,11 +193,12 @@ describe("release source pipeline", () => {
     const manifests = workspaceManifests(
       resolve(import.meta.dirname, "../../../../.."),
     );
-    expect(manifests).toHaveLength(25);
+    expect(manifests).toHaveLength(26);
     expect(manifests).toEqual(
       expect.arrayContaining([
         "packages/adapters/audit/sha256/package.json",
         "packages/shared/node-runtime/package.json",
+        "packages/shared/postgres-runtime/package.json",
       ]),
     );
     const f = fixture();

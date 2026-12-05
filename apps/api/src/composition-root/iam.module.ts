@@ -15,6 +15,7 @@ import { Sha256EmailVerificationTokenHasherAdapter } from "@architecture/iam-ema
 import { Argon2PasswordHasherAdapter } from "@architecture/iam-password-argon2";
 import {
   type IamDatabase,
+  initializeIamConfiguration,
   KyselyAccountDeletionAdapter,
   KyselyAccountExportAdapter,
   KyselyCriticalConfigurationConfirmationAdapter,
@@ -88,7 +89,7 @@ export async function buildIamModule(
     db,
     createOutbox,
   );
-  await configuration.initialize();
+  await initializeIamConfiguration(db);
   const policies = new PublishedIamPolicies(configuration),
     events = new AuditSecurityEventsAdapter(
       accountExporter,

@@ -2,11 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import type { ConfigurationStore } from "@architecture/iam/application";
 import { createIamSecurityEvent } from "@architecture/iam/application";
-import {
-  changedPolicyKeys,
-  DEFAULT_SECURITY_POLICY,
-  policyValue,
-} from "@architecture/iam/domain";
+import { changedPolicyKeys, policyValue } from "@architecture/iam/domain";
 import type { OutboxWriter } from "@architecture/messaging/application";
 import { type Kysely, sql } from "kysely";
 
@@ -26,50 +22,6 @@ export class KyselySecurityConfigurationAdapter implements ConfigurationStore {
     private readonly db: Kysely<IamDatabase>,
     private readonly outbox: (transaction: Kysely<IamDatabase>) => OutboxWriter,
   ) {}
-  async initialize() {
-    await this.db.transaction().execute(async (trx) => {
-      await sql`select pg_advisory_xact_lock(728194001)`.execute(trx);
-      const existing = await trx
-        .selectFrom("iam_security_config_revisions")
-        .select("id")
-        .where("status", "=", "published")
-        .executeTakeFirst();
-      if (existing) {
-        const stored = await trx
-          .selectFrom("iam_security_config_revisions")
-          .selectAll()
-          .where("id", "=", existing.id)
-          .executeTakeFirstOrThrow();
-        configurationRevision(stored);
-      } else {
-        const historical = await trx
-          .selectFrom("iam_security_config_revisions")
-          .select("id")
-          .executeTakeFirst();
-        if (historical) {
-          throw new Error(
-            "IAM configuration history exists without a published revision",
-          );
-        }
-        await trx
-          .insertInto("iam_security_config_revisions")
-          .values({
-            id: randomUUID(),
-            version: 1,
-            status: "published",
-            values: JSON.stringify(DEFAULT_SECURITY_POLICY),
-            representation_version: 2,
-            origin: "initialization",
-            justification: "Deployment initialization",
-            created_by: "00000000-0000-0000-0000-000000000000",
-            created_at: new Date(),
-            published_at: new Date(),
-            previous_revision_id: null,
-          })
-          .execute();
-      }
-    });
-  }
   readPublished() {
     return new KyselyPublishedConfigurationReader(this.db).readPublished();
   }

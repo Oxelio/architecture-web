@@ -29,6 +29,7 @@ import { NodemailerEmailSenderAdapter } from "@architecture/iam-email-nodemailer
 import { Argon2PasswordHasherAdapter } from "@architecture/iam-password-argon2";
 import {
   type IamDatabase,
+  initializeIamConfiguration,
   KyselyAccountDeletionAdapter,
   KyselyAccountExportAdapter,
   KyselyCriticalConfigurationConfirmationAdapter,
@@ -45,6 +46,7 @@ import {
 } from "@architecture/iam-persistence-kysely";
 import { RedisSessionAdapter } from "@architecture/iam-session-redis";
 import { KyselyOutboxWriterAdapter } from "@architecture/messaging-persistence-kysely";
+import { getAllMigrations } from "@architecture/postgres-runtime";
 import Fastify from "fastify";
 import { Redis } from "ioredis";
 import { Kysely, PostgresDialect, sql, type Transaction } from "kysely";
@@ -61,7 +63,6 @@ import {
 } from "vitest";
 
 import { authPlugin } from "#app/auth";
-import { getAllMigrations } from "#app/scripts/migrations.provider";
 import type { AppDatabase } from "#composition-root/database.module";
 import { buildIamModule } from "#composition-root/iam.module";
 import { registerHttpAudit } from "#helpers/register-http-audit";
@@ -1969,7 +1970,7 @@ describe.skipIf(!enabled)("IAM PostgreSQL/Redis security boundaries", () => {
     const actor = await account(true);
     const store = new KyselySecurityConfigurationAdapter(iamDb, outbox);
     const historyLength = (await store.history()).length;
-    await store.initialize();
+    await initializeIamConfiguration(iamDb);
     const current = await store.readPublished();
     expect(
       await new KyselyPublishedConfigurationReader(iamDb).readPublished(),
@@ -3307,7 +3308,7 @@ describe.skipIf(!enabled)("IAM PostgreSQL/Redis security boundaries", () => {
       .set({ values: JSON.stringify(legacy), representation_version: 1 })
       .where("id", "=", current.id)
       .execute();
-    await store.initialize();
+    await initializeIamConfiguration(iamDb);
     const decoded = await store.readPublished();
     expect(decoded.values.accounts.allowedLoginIdentifiers).toEqual(["email"]);
     expect(decoded.values.sessions.durationMinutes).toBe(137);
@@ -3616,8 +3617,12 @@ describe.skipIf(!enabled)("IAM PostgreSQL/Redis security boundaries", () => {
         ).password_hash,
       ).toBe("legacy-hash-fixture");
 
-      await config.initialize();
-      await config.initialize();
+      await initializeIamConfiguration(
+        upgrade as unknown as Kysely<IamDatabase>,
+      );
+      await initializeIamConfiguration(
+        upgrade as unknown as Kysely<IamDatabase>,
+      );
       expect(await config.readPublished()).toMatchObject({
         id,
         version: 1,

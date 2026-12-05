@@ -40,6 +40,7 @@ import {
   KyselyNotificationPreferenceRepositoryAdapter,
   type NotificationDatabase,
 } from "@architecture/notifications-persistence-kysely";
+import { getAllMigrations } from "@architecture/postgres-runtime";
 import fastify, {
   type FastifyInstance,
   type FastifyPluginCallback,
@@ -55,7 +56,6 @@ import { buildMcpRoutes } from "#adapters/mcp/mcp.routes";
 import { createMcpResource } from "#adapters/mcp/mcp-resource";
 import { buildMcpTools } from "#adapters/mcp/mcp-tools";
 import { authPlugin } from "#app/auth";
-import { getAllMigrations } from "#app/scripts/migrations.provider";
 import type { AppDatabase } from "#composition-root/database.module";
 import { buildIamModule } from "#composition-root/iam.module";
 import { loadMcpOptions, mcpPath } from "#config/mcp.config";

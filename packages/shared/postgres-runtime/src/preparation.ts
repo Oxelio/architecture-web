@@ -1,0 +1,148 @@
+import {
+  type IamDatabase,
+  initializeIamConfiguration,
+} from "@architecture/iam-persistence-kysely";
+import { type Kysely, sql } from "kysely";
+import { Migrator } from "kysely/migration";
+import { escapeLiteral } from "pg";
+
+import type { RuntimeDatabase } from "./database.js";
+import { getAllMigrations } from "./migration-inventory.js";
+import {
+  migrationTable,
+  runtimeAccess,
+  type RuntimeKind,
+} from "./runtime-access.js";
+import { assertRuntimeIdentity } from "./runtime-preflight.js";
+
+export interface RuntimeLogin {
+  readonly user: string;
+  readonly password: string;
+}
+
+export type RuntimeLogins = Readonly<Record<RuntimeKind, RuntimeLogin>>;
+
+function migrator(db: Kysely<RuntimeDatabase>) {
+  return new Migrator({
+    db,
+    migrationTableName: migrationTable,
+    provider: { getMigrations: async () => getAllMigrations() },
+  });
+}
+
+export async function migrateDatabase(
+  db: Kysely<RuntimeDatabase>,
+  direction: "up" | "down",
+): Promise<void> {
+  const migrations = migrator(db);
+  const result =
+    direction === "up"
+      ? await migrations.migrateToLatest()
+      : await migrations.migrateDown();
+  if (result.error) {
+    throw new Error("Database migration failed");
+  }
+}
+
+export async function prepareDatabase(
+  db: Kysely<RuntimeDatabase>,
+  logins: RuntimeLogins,
+) {
+  if (
+    logins.api.user === logins.worker.user ||
+    logins.api.password === logins.worker.password ||
+    Object.values(logins).some(
+      ({ user, password }) =>
+        !/^[a-z_][a-z0-9_]{0,62}$/.test(user) ||
+        !password ||
+        password.includes("\0"),
+    )
+  ) {
+    throw new Error("Invalid runtime login configuration");
+  }
+  await migrateDatabase(db, "up");
+  try {
+    await initializeIamConfiguration(db.$pickTables<keyof IamDatabase>());
+  } catch {
+    throw new Error("Database IAM bootstrap failed");
+  }
+  try {
+    await db.transaction().execute(async (trx) => {
+      const { rows } = await sql<{ database: string; owner: string }>`
+        select current_database() as database, current_user as owner
+      `.execute(trx);
+      const connection = rows[0];
+      if (!connection) {
+        throw new Error("Missing preparation identity");
+      }
+      const database = sql.id(connection.database);
+      await sql`revoke create on schema public from public`.execute(trx);
+      await sql`revoke temporary, create on database ${database} from public`.execute(
+        trx,
+      );
+      for (const runtime of ["api", "worker"] as const) {
+        const { user, password } = logins[runtime];
+        if (user === connection.owner) {
+          throw new Error("Runtime login is the preparation identity");
+        }
+        const role = sql.id(user);
+        const exists = await sql<{ exists: boolean }>`
+          select exists (select 1 from pg_catalog.pg_roles where rolname = ${user})
+        `.execute(trx);
+        if (!exists.rows[0]?.exists) {
+          await sql`create role ${role} login noinherit`.execute(trx);
+        }
+        await assertRuntimeIdentity(trx, user);
+        await sql`alter role ${role} password ${sql.raw(escapeLiteral(password))}`.execute(
+          trx,
+        );
+        await sql`revoke all privileges on database ${database} from ${role}`.execute(
+          trx,
+        );
+        await sql`grant connect on database ${database} to ${role}`.execute(
+          trx,
+        );
+        await sql`revoke all privileges on schema public from ${role}`.execute(
+          trx,
+        );
+        await sql`grant usage on schema public to ${role}`.execute(trx);
+        await sql`alter role ${role} in database ${database} set search_path to public`.execute(
+          trx,
+        );
+        await sql`revoke all privileges on all tables in schema public from ${role}`.execute(
+          trx,
+        );
+        await sql`revoke all privileges on all sequences in schema public from ${role}`.execute(
+          trx,
+        );
+        const columns = await sql<{ table: string; names: string[] }>`
+          select c.relname as table, array_agg(a.attname order by a.attnum)::text[] as names
+          from pg_catalog.pg_class c
+          join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+          join pg_catalog.pg_attribute a on a.attrelid = c.oid
+          where n.nspname = 'public' and c.relkind in ('r','p','v','m','f')
+            and a.attnum > 0 and not a.attisdropped
+          group by c.relname
+        `.execute(trx);
+        for (const entry of columns.rows) {
+          await sql`revoke all privileges (${sql.join(entry.names.map((name) => sql.id(name)))})
+            on ${sql.id("public", entry.table)} from ${role}`.execute(trx);
+        }
+        for (const [name, access] of Object.entries(runtimeAccess[runtime])) {
+          const table = sql.id("public", name);
+          for (const [operation, columns] of Object.entries(access)) {
+            const privilege = sql.raw(operation);
+            if (columns === true) {
+              await sql`grant ${privilege} on ${table} to ${role}`.execute(trx);
+            } else {
+              await sql`grant ${privilege} (${sql.join(columns.map((column) => sql.id(column)))})
+                on ${table} to ${role}`.execute(trx);
+            }
+          }
+        }
+      }
+    });
+  } catch {
+    throw new Error("Database runtime role preparation failed");
+  }
+}
