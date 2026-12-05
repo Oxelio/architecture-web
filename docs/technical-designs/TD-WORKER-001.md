@@ -582,7 +582,7 @@ Document rehearsal and operator decision points.
 
 Apply [Testing and verification](../development/testing.md), with
 candidate-bound evidence and real disposable PostgreSQL. Reuse the
-[existing event integration suite](../../apps/api/src/adapters/iam/iam-events.integration.spec.ts)
+[existing event integration suite](../../apps/worker/src/iam-events.integration.spec.ts)
 and migrate fixtures without introducing cross-app imports. Add focused
 runtime/deployment tests where unit or existing SQL tests cannot establish
 the new boundary. Tests use synthetic data and fake providers or isolated

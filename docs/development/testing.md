@@ -231,7 +231,8 @@ Use the dedicated disposable Compose project, which has no application volumes:
 docker compose -p iam-refactor-tests -f compose.iam-test.yml up -d --wait
 $env:IAM_INTEGRATION_DATABASE_URL = 'postgresql://iam_test:iam_test@127.0.0.1:55432/iam_refactor_test'
 $env:IAM_INTEGRATION_REDIS_URL = 'redis://127.0.0.1:56379/15'
-pnpm --filter api test src/adapters/iam/iam-security.integration.spec.ts src/adapters/iam/iam-events.integration.spec.ts src/adapters/iam/delegated-authorization.integration.spec.ts
+pnpm --filter api test src/adapters/iam/iam-security.integration.spec.ts src/adapters/iam/delegated-authorization.integration.spec.ts
+pnpm --filter worker test src/iam-events.integration.spec.ts
 docker compose -p iam-refactor-tests -f compose.iam-test.yml down
 ```
 
