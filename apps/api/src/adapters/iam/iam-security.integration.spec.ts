@@ -308,6 +308,7 @@ describe.skipIf(!enabled)("IAM PostgreSQL/Redis security boundaries", () => {
     if (migrated.error) {
       throw migrated.error;
     }
+    await initializeIamConfiguration(iamDb);
     redis = new Redis(redisUrl, { maxRetriesPerRequest: 1 });
     await redis.ping();
     module = await buildIamModule(

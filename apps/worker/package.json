@@ -12,7 +12,8 @@
     "lint:fix": "eslint . --fix",
     "format": "prettier . --write",
     "format:check": "prettier . --check",
-    "start": "node dist/main.js"
+    "start": "node dist/main.js",
+    "dev": "node --env-file-if-exists=.env --import tsx --watch src/main.ts"
   },
   "dependencies": {
     "@architecture/audit": "workspace:*",
@@ -40,8 +41,12 @@
     "@vitest/coverage-v8": "^4.1.10",
     "eslint": "^9.39.5",
     "prettier": "^3.9.6",
+    "tsx": "^4.23.1",
     "typescript": "^5.9.3",
     "vitest": "^4.1.10"
   },
-  "private": true
+  "private": true,
+  "files": [
+    "dist"
+  ]
 }

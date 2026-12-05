@@ -576,7 +576,8 @@ credentials/configuration as appropriate without resetting queue state.
 Never run incompatible old and new consumers in parallel, replay uncertain
 provider effects manually, truncate data or restore a stale database over
 new accepted facts. No old compatibility code ships in the target release.
-Document rehearsal and operator decision points.
+Follow the [backend operations guide](../development/backend-runtime-operations.md)
+for rehearsal and operator decision points.
 
 ## 10. Validation strategy
 

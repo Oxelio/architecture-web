@@ -4,7 +4,10 @@ import { z } from "zod";
 export function loadDatabasePreparationConfig(
   env: NodeJS.ProcessEnv = process.env,
 ) {
-  config({ path: new URL("../../.env", import.meta.url), quiet: true });
+  config({
+    path: new URL("../../.env.preparation", import.meta.url),
+    quiet: true,
+  });
   const result = z
     .object({
       host: z.string().min(1),

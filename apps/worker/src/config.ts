@@ -47,8 +47,8 @@ export function loadWorkerConfig(
     channels: env["WORKER_NOTIFICATION_CHANNELS"]
       ?.split(",")
       .map((channel) => channel.trim()),
-    slack: env["WORKER_SLACK_WEBHOOK_URL"],
-    sms: env["WORKER_SMS_WEBHOOK_URL"],
+    slack: env["WORKER_SLACK_WEBHOOK_URL"] || undefined,
+    sms: env["WORKER_SMS_WEBHOOK_URL"] || undefined,
   });
   if (!result.success) {
     throw new Error("Invalid Worker configuration");
