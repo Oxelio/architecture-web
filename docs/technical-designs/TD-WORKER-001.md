@@ -55,17 +55,17 @@ authorized by the source-breaking disposition.
 
 ## 2. Bounded-context and runtime responsibilities
 
-| Capability | API | Worker |
-| --- | --- | --- |
-| HTTP, IAM operations, OAuth and MCP | Host | — |
-| Transaction-bound fact append and direct Audit acceptance | Producer | — |
-| Audit queries, account export projection and manual purge | Host | — |
-| Notifications inbox and preferences | Host | — |
-| Outbox claim, dispatch and settlement | — | Host |
-| Audit acceptance projection, integration facts and privacy cleanup | — | Host |
-| Notifications intake, eligibility and provider delivery | — | Host |
-| Periodic Audit retention | — | Host |
-| OAuth protocol retention | Host when enabled | — |
+| Capability                                                         | API               | Worker |
+| ------------------------------------------------------------------ | ----------------- | ------ |
+| HTTP, IAM operations, OAuth and MCP                                | Host              | —      |
+| Transaction-bound fact append and direct Audit acceptance          | Producer          | —      |
+| Audit queries, account export projection and manual purge          | Host              | —      |
+| Notifications inbox and preferences                                | Host              | —      |
+| Outbox claim, dispatch and settlement                              | —                 | Host   |
+| Audit acceptance projection, integration facts and privacy cleanup | —                 | Host   |
+| Notifications intake, eligibility and provider delivery            | —                 | Host   |
+| Periodic Audit retention                                           | —                 | Host   |
+| OAuth protocol retention                                           | Host when enabled | —      |
 
 The API retains direct IAM verification, recovery and cancellation
 communications. Do not route secrets through generic facts. No new account
@@ -278,16 +278,16 @@ the operations needed by the selected queries, including required sequence
 or schema usage if applicable. Design against actual SQL, not TypeScript
 `$pickTables` (which provides no database enforcement).
 
-| Resource | Required Worker access |
-| --- | --- |
-| IAM users, verified login identities, published policy, erasure evidence | Read only, necessary columns and rows |
-| IAM authenticators, MFA secrets, OAuth artifacts, unrelated IAM tables | None |
-| Messaging Outbox | Select and update processing fields; no producer write unless a concrete existing contract requires it and is reviewed |
-| Audit events and deletion markers | Read, insert, privacy updates and retention deletes needed by current handlers |
-| Notifications consumption markers, inbox and deliveries | Read/insert and delivery-state updates required by intake, claim and settlement |
-| Notification preferences | Read only |
-| Notification acknowledgement/archive | No Worker update |
-| Schema and role administration | None |
+| Resource                                                                 | Required Worker access                                                                                                 |
+| ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
+| IAM users, verified login identities, published policy, erasure evidence | Read only, necessary columns and rows                                                                                  |
+| IAM authenticators, MFA secrets, OAuth artifacts, unrelated IAM tables   | None                                                                                                                   |
+| Messaging Outbox                                                         | Select and update processing fields; no producer write unless a concrete existing contract requires it and is reviewed |
+| Audit events and deletion markers                                        | Read, insert, privacy updates and retention deletes needed by current handlers                                         |
+| Notifications consumption markers, inbox and deliveries                  | Read/insert and delivery-state updates required by intake, claim and settlement                                        |
+| Notification preferences                                                 | Read only                                                                                                              |
+| Notification acknowledgement/archive                                     | No Worker update                                                                                                       |
+| Schema and role administration                                           | None                                                                                                                   |
 
 For IAM reads use authoritative primary state; do not introduce caches or
 read replicas that can lag revocation/erasure. Preserve current five-second
@@ -316,19 +316,19 @@ The following grants derive from current adapters and are the target minimum
 for the existing table layout. SELECT ALL means the current SQL explicitly
 reads all columns; it does not mean unrestricted access to the schema.
 
-| Table | SELECT | INSERT | UPDATE | DELETE |
-| --- | --- | --- | --- | --- |
-| iam_users | id, role, status | — | — | — |
-| iam_login_identities | user_id, kind, verification_status, normalized_value | — | — | — |
-| iam_security_config_revisions | All current columns used by readPublished | — | — | — |
-| iam_account_erasure_evidence | subject_key | — | — | — |
-| messaging_outbox | All | — | status, attempts, available_at, claimed_at, claim_token, published_at, last_error | — |
-| audit_events | All | Current append columns | actor_id, subject_id, metadata, correlation_id, client | Yes |
-| audit_deleted_subjects | reference, expires_at | reference, expires_at | — | Yes |
-| notification_consumptions | source_event_id (consumed_at only if needed for diagnostics) | source_event_id, consumed_at | — | — |
-| notifications | id, recipient_id, source_event_id, type, severity, title, message, action, created_at, read_at, archived_at | Same columns (current intake) | — | — |
-| notification_deliveries | id, notification_id, channel, destination, audience, suppression_reason, status, attempts, available_at, claimed_at, claim_token, sent_at, unresolved_eligibility_checks, processing_phase, last_provider_outcome; last_error only if needed for minimized aggregate diagnostics | id, notification_id, channel, destination, audience, suppression_reason, status, attempts, available_at, claimed_at, claim_token, sent_at, last_error | status, suppression_reason, attempts, available_at, claimed_at, claim_token, sent_at, last_error, destination, unresolved_eligibility_checks, processing_phase, last_provider_outcome | — |
-| notification_preferences | All current columns used by find | — | — | — |
+| Table                         | SELECT                                                                                                                                                                                                                                                                           | INSERT                                                                                                                                                | UPDATE                                                                                                                                                                                | DELETE |
+| ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ |
+| iam_users                     | id, role, status                                                                                                                                                                                                                                                                 | —                                                                                                                                                     | —                                                                                                                                                                                     | —      |
+| iam_login_identities          | user_id, kind, verification_status, normalized_value                                                                                                                                                                                                                             | —                                                                                                                                                     | —                                                                                                                                                                                     | —      |
+| iam_security_config_revisions | All current columns used by readPublished                                                                                                                                                                                                                                        | —                                                                                                                                                     | —                                                                                                                                                                                     | —      |
+| iam_account_erasure_evidence  | subject_key                                                                                                                                                                                                                                                                      | —                                                                                                                                                     | —                                                                                                                                                                                     | —      |
+| messaging_outbox              | All                                                                                                                                                                                                                                                                              | —                                                                                                                                                     | status, attempts, available_at, claimed_at, claim_token, published_at, last_error                                                                                                     | —      |
+| audit_events                  | All                                                                                                                                                                                                                                                                              | Current append columns                                                                                                                                | actor_id, subject_id, metadata, correlation_id, client                                                                                                                                | Yes    |
+| audit_deleted_subjects        | reference, expires_at                                                                                                                                                                                                                                                            | reference, expires_at                                                                                                                                 | —                                                                                                                                                                                     | Yes    |
+| notification_consumptions     | source_event_id (consumed_at only if needed for diagnostics)                                                                                                                                                                                                                     | source_event_id, consumed_at                                                                                                                          | —                                                                                                                                                                                     | —      |
+| notifications                 | id, recipient_id, source_event_id, type, severity, title, message, action, created_at, read_at, archived_at                                                                                                                                                                      | Same columns (current intake)                                                                                                                         | —                                                                                                                                                                                     | —      |
+| notification_deliveries       | id, notification_id, channel, destination, audience, suppression_reason, status, attempts, available_at, claimed_at, claim_token, sent_at, unresolved_eligibility_checks, processing_phase, last_provider_outcome; last_error only if needed for minimized aggregate diagnostics | id, notification_id, channel, destination, audience, suppression_reason, status, attempts, available_at, claimed_at, claim_token, sent_at, last_error | status, suppression_reason, attempts, available_at, claimed_at, claim_token, sent_at, last_error, destination, unresolved_eligibility_checks, processing_phase, last_provider_outcome | —      |
+| notification_preferences      | All current columns used by find                                                                                                                                                                                                                                                 | —                                                                                                                                                     | —                                                                                                                                                                                     | —      |
 
 The source evidence is the IAM
 [recipient reader](../../packages/adapters/iam/persistence-kysely/src/adapters/kysely-user.adapter.ts),
@@ -376,18 +376,18 @@ unnecessarily. For a fresh deployment the preparation/administration identity
 owns schema setup. Provision a separate non-owner API login as well,
 limited to these capabilities:
 
-| Resource | API runtime access |
-| --- | --- |
-| IAM-owned account, authentication, security configuration, deletion/export and delegated authorization tables | Existing interactive and protocol persistence operations only, including OAuth maintenance |
-| IAM erasure evidence | Existing append/read semantics, no new update or delete capability |
-| messaging_outbox | Transactional producer INSERT and conflict-target read privileges required by its SQL; no consumer updates or deletes |
-| audit_events | Existing query/export SELECT; DELETE for existing manual retention purge |
-| audit_deleted_subjects | DELETE and predicate reads required by the existing manual purge |
-| notifications | Existing inbox SELECT and acknowledgement UPDATE (read_at; archive only if a current authorized operation requires it) |
-| notification_preferences | Existing preference SELECT/INSERT/UPDATE |
-| notification_consumptions / notification_deliveries | No consumer privilege; no access unless a current approved API operation demonstrably needs a specific read |
-| Migration metadata | Read-only compatibility check |
-| Schema and role administration | None |
+| Resource                                                                                                      | API runtime access                                                                                                     |
+| ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| IAM-owned account, authentication, security configuration, deletion/export and delegated authorization tables | Existing interactive and protocol persistence operations only, including OAuth maintenance                             |
+| IAM erasure evidence                                                                                          | Existing append/read semantics, no new update or delete capability                                                     |
+| messaging_outbox                                                                                              | Transactional producer INSERT and conflict-target read privileges required by its SQL; no consumer updates or deletes  |
+| audit_events                                                                                                  | Existing query/export SELECT; DELETE for existing manual retention purge                                               |
+| audit_deleted_subjects                                                                                        | DELETE and predicate reads required by the existing manual purge                                                       |
+| notifications                                                                                                 | Existing inbox SELECT and acknowledgement UPDATE (read_at; archive only if a current authorized operation requires it) |
+| notification_preferences                                                                                      | Existing preference SELECT/INSERT/UPDATE                                                                               |
+| notification_consumptions / notification_deliveries                                                           | No consumer privilege; no access unless a current approved API operation demonstrably needs a specific read            |
+| Migration metadata                                                                                            | Read-only compatibility check                                                                                          |
+| Schema and role administration                                                                                | None                                                                                                                   |
 
 Use an explicit allowlist of existing IAM tables and actual persistence
 operations, not schema-wide or future-table DML grants. IAM remains the
@@ -588,24 +588,24 @@ runtime/deployment tests where unit or existing SQL tests cannot establish
 the new boundary. Tests use synthetic data and fake providers or isolated
 Mailpit; no real recipient is required.
 
-| Scenario | Required evidence |
-| --- | --- |
-| Fresh database, preparation then Worker, API and Redis stopped | Real process starts, remains alive and consumes seeded durable facts; no hidden API/Redis dependency |
-| Existing populated database | Bootstrap is idempotent and preserves published policy, pending rows, claims and counters |
-| API active, Worker stopped | API contracts and direct IAM communications unchanged; durable facts accumulate |
-| Worker active, API stopped | Pending Outbox, Notifications and Audit retention progress |
-| Worker restart or crash mid-claim/admission | Lease recovery and fenced late settlement; no reset of budgets |
-| Two independent Worker instances | Real PostgreSQL claims, replay and privacy protections; coherent provider set |
-| IAM administrator removal, erasure, lookup failure | Current authority, correct withholding/retry, other recipients unaffected |
-| Partial consumer failure, provider timeout and acknowledgement race | Existing atomic selection and idempotency; minimized unknown outcome |
-| Periodic and manual purge | Legal holds and late-fact protection; manual route remains usable |
-| Invalid configuration and bootstrap/permission failure | Fail before consumption/serving; reject missing/extra migration, wrong role, inherited overgrant, missing column privilege, incomplete enabled channel and replica configuration mismatch; no mutating startup probes |
-| Restricted runtime roles | Required operations succeed under actual logins; Worker IAM writes, secret reads, acknowledgement writes and DDL fail; API consumer updates, DDL and owner membership denied |
-| SIGTERM and forced termination | No new claims/diagnostic acquisition after shutdown, bounded drain and cleanup even with a hanging provider/connection, normal abandoned-claim recovery |
-| Coordinated cutover/rollback | Old pollers removed; existing data preserved; safe recovery procedure rehearsed |
-| Progress diagnostics | Idle loop healthy; caught handler/provider failures, repeatedly retried aged work, stale claims and diagnostic failure distinguishable from successful settlement; synthetic sensitive values absent |
-| Build and Compose | Worker image runs independently as non-root; no API-private imports or unnecessary credentials |
-| API/OAuth/MCP regression | Existing public contracts, revocation/admission, OAuth retention and relevant approved behavior preserved |
+| Scenario                                                            | Required evidence                                                                                                                                                                                                     |
+| ------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Fresh database, preparation then Worker, API and Redis stopped      | Real process starts, remains alive and consumes seeded durable facts; no hidden API/Redis dependency                                                                                                                  |
+| Existing populated database                                         | Bootstrap is idempotent and preserves published policy, pending rows, claims and counters                                                                                                                             |
+| API active, Worker stopped                                          | API contracts and direct IAM communications unchanged; durable facts accumulate                                                                                                                                       |
+| Worker active, API stopped                                          | Pending Outbox, Notifications and Audit retention progress                                                                                                                                                            |
+| Worker restart or crash mid-claim/admission                         | Lease recovery and fenced late settlement; no reset of budgets                                                                                                                                                        |
+| Two independent Worker instances                                    | Real PostgreSQL claims, replay and privacy protections; coherent provider set                                                                                                                                         |
+| IAM administrator removal, erasure, lookup failure                  | Current authority, correct withholding/retry, other recipients unaffected                                                                                                                                             |
+| Partial consumer failure, provider timeout and acknowledgement race | Existing atomic selection and idempotency; minimized unknown outcome                                                                                                                                                  |
+| Periodic and manual purge                                           | Legal holds and late-fact protection; manual route remains usable                                                                                                                                                     |
+| Invalid configuration and bootstrap/permission failure              | Fail before consumption/serving; reject missing/extra migration, wrong role, inherited overgrant, missing column privilege, incomplete enabled channel and replica configuration mismatch; no mutating startup probes |
+| Restricted runtime roles                                            | Required operations succeed under actual logins; Worker IAM writes, secret reads, acknowledgement writes and DDL fail; API consumer updates, DDL and owner membership denied                                          |
+| SIGTERM and forced termination                                      | No new claims/diagnostic acquisition after shutdown, bounded drain and cleanup even with a hanging provider/connection, normal abandoned-claim recovery                                                               |
+| Coordinated cutover/rollback                                        | Old pollers removed; existing data preserved; safe recovery procedure rehearsed                                                                                                                                       |
+| Progress diagnostics                                                | Idle loop healthy; caught handler/provider failures, repeatedly retried aged work, stale claims and diagnostic failure distinguishable from successful settlement; synthetic sensitive values absent                  |
+| Build and Compose                                                   | Worker image runs independently as non-root; no API-private imports or unnecessary credentials                                                                                                                        |
+| API/OAuth/MCP regression                                            | Existing public contracts, revocation/admission, OAuth retention and relevant approved behavior preserved                                                                                                             |
 
 Run workspace build, typechecks (including tests), lint, unit/coverage suites,
 real integration and tooling validation, formatting and documentation links
