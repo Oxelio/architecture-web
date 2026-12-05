@@ -17,10 +17,13 @@ export class OutboxWorker {
     private readonly logger: OutboxWorkerLogger = console,
   ) {}
 
-  async drain(batchSize = 50): Promise<number> {
+  async drain(batchSize = 50, signal?: AbortSignal): Promise<number> {
+    if (signal?.aborted) {
+      return 0;
+    }
     await this.repository.recoverStale();
     let processed = 0;
-    while (processed < batchSize) {
+    while (processed < batchSize && !signal?.aborted) {
       const claim = await this.repository.claim();
       if (!claim) {
         break;
@@ -29,10 +32,10 @@ export class OutboxWorker {
       try {
         await this.router.dispatch(message.event);
         message.markPublished();
-      } catch (error) {
-        message.markFailed(error);
+      } catch {
+        message.markFailed("dispatch_failed");
         this.logger.error(
-          { error, eventId: message.identifier.value },
+          { eventId: message.identifier.value, code: "dispatch_failed" },
           "Outbox dispatch failed",
         );
       }

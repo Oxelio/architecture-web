@@ -25,6 +25,7 @@ import {
   KyselyAccountDeletionAdapter,
   KyselyAccountExportAdapter,
   KyselyDelegatedAuthorizationAdapter,
+  KyselyDeliveryEligibilityReader,
 } from "@architecture/iam-persistence-kysely";
 import { RedisSessionAdapter } from "@architecture/iam-session-redis";
 import {
@@ -1696,7 +1697,9 @@ describe.skipIf(!databaseUrl || !redisUrl)(
       const deletion = new KyselyAccountDeletionAdapter(iamDb, outbox);
       expect(await deletion.eraseIfDue(deletionId, new Date())).toBe(accountId);
       expect(
-        await deletion.readAffectedUserDeliveryEligibility(accountId),
+        await new KyselyDeliveryEligibilityReader(
+          iamDb,
+        ).readAffectedUserDeliveryEligibility(accountId),
       ).toBe("erased");
       for (const table of linked) {
         expect(await rows(table)).toEqual([]);

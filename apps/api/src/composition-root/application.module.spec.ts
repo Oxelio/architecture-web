@@ -28,7 +28,7 @@ vi.mock("#config/app.config", () => ({
 vi.mock("./database.module.js", () => ({ createDatabase: () => state.db }));
 vi.mock("./redis.module.js", () => ({ createRedis: state.createRedis }));
 vi.mock("./iam.module.js", () => ({ buildIamModule: state.buildIam }));
-vi.mock("./background-polling.js", () => ({
+vi.mock("@architecture/node-runtime", () => ({
   startBackgroundPolling: state.poll,
 }));
 

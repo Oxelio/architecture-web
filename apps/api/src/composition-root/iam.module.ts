@@ -3,8 +3,6 @@ import type {
   AuditAccountExporter,
 } from "@architecture/audit/application";
 import {
-  type AccountRecipientReader,
-  type AffectedUserDeliveryEligibilityReader,
   type ConfigurationStore,
   createIam,
   type IamApplication,
@@ -75,8 +73,6 @@ export async function buildIamModule(
   iam: IamApplication;
   configuration: ConfigurationStore;
   securityEvents: SecurityEventRecorder;
-  recipientReads: AccountRecipientReader;
-  deliveryEligibility: AffectedUserDeliveryEligibilityReader;
   oauth?: OAuthProvider | undefined;
 }> {
   const db = database.$pickTables<keyof IamDatabase>();
@@ -172,8 +168,6 @@ export async function buildIamModule(
     iam,
     configuration,
     securityEvents: events,
-    recipientReads: users,
-    deliveryEligibility: deletions,
     oauth,
   };
 }

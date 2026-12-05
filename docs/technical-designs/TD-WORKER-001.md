@@ -331,9 +331,9 @@ reads all columns; it does not mean unrestricted access to the schema.
 | notification_preferences      | All current columns used by find                                                                                                                                                                                                                                                 | —                                                                                                                                                     | —                                                                                                                                                                                     | —      |
 
 The source evidence is the IAM
-[recipient reader](../../packages/adapters/iam/persistence-kysely/src/adapters/kysely-user.adapter.ts),
-[erasure reader](../../packages/adapters/iam/persistence-kysely/src/adapters/kysely-account-deletion.adapter.ts),
-[configuration reader](../../packages/adapters/iam/persistence-kysely/src/adapters/kysely-security-configuration.adapter.ts),
+[recipient reader](../../packages/adapters/iam/persistence-kysely/src/adapters/kysely-account-recipient-reader.ts),
+[erasure reader](../../packages/adapters/iam/persistence-kysely/src/adapters/kysely-delivery-eligibility-reader.ts),
+[configuration reader](../../packages/adapters/iam/persistence-kysely/src/adapters/kysely-published-configuration-reader.ts),
 [Outbox adapter](../../packages/adapters/messaging/persistence-kysely/src/kysely-outbox.adapter.ts),
 [Audit adapter](../../packages/adapters/audit/persistence-kysely/src/kysely-audit.repository.adapter.ts),
 [Notifications adapter](../../packages/adapters/notifications/persistence-kysely/src/kysely-notification.repository.adapter.ts)
@@ -420,7 +420,7 @@ to avoid indefinite postponement after frequent restart. This is a technical
 scheduling choice; no retention duration changes. Preserve non-overlap within
 each process; PostgreSQL coordinates across processes. The Worker must remain
 alive explicitly; the existing
-[polling helper](../../apps/api/src/composition-root/background-polling.ts)
+[polling helper](../../packages/shared/node-runtime/src/background-polling.ts)
 unrefs its timer and cannot alone guarantee standalone process liveness.
 
 Startup creates owned resources, verifies prerequisites and starts loops only

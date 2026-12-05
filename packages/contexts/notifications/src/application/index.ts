@@ -1,7 +1,10 @@
 export {
-  createNotifications,
-  type NotificationsApplication,
-  type NotificationsDependencies,
+  type AsynchronousNotificationsApplication,
+  type AsynchronousNotificationsDependencies,
+  createAsynchronousNotifications,
+  createInteractiveNotifications,
+  type InteractiveNotificationsApplication,
+  type InteractiveNotificationsDependencies,
 } from "./create-notifications.js";
 export type {
   DeliverPendingNotifications,

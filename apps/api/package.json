@@ -47,6 +47,7 @@
   "dependencies": {
     "@architecture/audit": "workspace:*",
     "@architecture/audit-persistence-kysely": "workspace:*",
+    "@architecture/audit-sha256": "workspace:*",
     "@architecture/iam": "workspace:*",
     "@architecture/iam-email-nodemailer": "workspace:*",
     "@architecture/iam-email-verification-sha256": "workspace:*",
@@ -55,6 +56,7 @@
     "@architecture/iam-session-redis": "workspace:*",
     "@architecture/messaging": "workspace:*",
     "@architecture/messaging-persistence-kysely": "workspace:*",
+    "@architecture/node-runtime": "workspace:*",
     "@architecture/notifications": "workspace:*",
     "@architecture/notifications-delivery-nodemailer": "workspace:*",
     "@architecture/notifications-delivery-slack-webhook": "workspace:*",

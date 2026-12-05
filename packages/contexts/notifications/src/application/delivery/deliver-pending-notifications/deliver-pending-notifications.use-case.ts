@@ -30,10 +30,13 @@ export class DeliverPendingNotificationsUseCase implements DeliverPendingNotific
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
       return Result.failure(DeliverPendingNotificationsErrors.invalidLimit);
     }
+    if (input.signal?.aborted) {
+      return Result.success(0);
+    }
     await this.repository.recoverStaleDeliveries();
     let deliveryCount = 0;
     // Resolve eligibility and finalize each claim before acquiring the next one.
-    while (deliveryCount < limit) {
+    while (deliveryCount < limit && !input.signal?.aborted) {
       const reservation = await this.repository.claimDelivery();
       if (!reservation) {
         break;

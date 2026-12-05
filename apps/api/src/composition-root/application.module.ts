@@ -15,6 +15,7 @@ import {
   type AuditDatabase,
   KyselyAuditRepositoryAdapter,
 } from "@architecture/audit-persistence-kysely";
+import { Sha256AuditPseudonymizerAdapter } from "@architecture/audit-sha256";
 import type {
   IamApplication,
   PublishedConfigurationReader,
@@ -24,6 +25,8 @@ import type { ProtectedResource } from "@architecture/iam/domain";
 import { NodemailerEmailSenderAdapter } from "@architecture/iam-email-nodemailer";
 import {
   type IamDatabase,
+  KyselyAccountRecipientReader,
+  KyselyDeliveryEligibilityReader,
   KyselyUserAdapter,
 } from "@architecture/iam-persistence-kysely";
 import {
@@ -35,10 +38,12 @@ import {
   KyselyOutboxWriterAdapter,
   type MessagingDatabase,
 } from "@architecture/messaging-persistence-kysely";
+import { startBackgroundPolling } from "@architecture/node-runtime";
 import {
-  createNotifications,
+  createAsynchronousNotifications,
+  createInteractiveNotifications,
+  type InteractiveNotificationsApplication,
   type NotificationDelivery,
-  type NotificationsApplication,
 } from "@architecture/notifications/application";
 import { NodemailerNotificationDeliveryAdapter } from "@architecture/notifications-delivery-nodemailer";
 import { SlackWebhookNotificationDeliveryAdapter } from "@architecture/notifications-delivery-slack-webhook";
@@ -50,7 +55,6 @@ import {
 } from "@architecture/notifications-persistence-kysely";
 
 import { IamAuditAccessAdapter } from "#adapters/audit/iam-audit-access.adapter";
-import { Sha256AuditPseudonymizerAdapter } from "#adapters/audit/sha256-audit-pseudonymizer.adapter";
 import type { OAuthProvider } from "#adapters/iam/oauth-provider";
 import { createMcpResource } from "#adapters/mcp/mcp-resource";
 import { IamNotificationRecipientDirectoryAdapter } from "#adapters/notifications/iam-notification-recipient-directory.adapter";
@@ -58,7 +62,6 @@ import { loadConfig } from "#config/app.config";
 import { loadMcpOptions, type McpOptions } from "#config/mcp.config";
 import { loadOAuthOptions } from "#config/oauth.config";
 
-import { startBackgroundPolling } from "./background-polling.js";
 import { createDatabase } from "./database.module.js";
 import { buildIamModule } from "./iam.module.js";
 import { createRedis } from "./redis.module.js";
@@ -69,7 +72,7 @@ export interface ApplicationModule {
   readonly configuration: PublishedConfigurationReader;
   readonly audit: AuditRetention;
   readonly auditQueries: AuditQueriesApplication;
-  readonly notifications: NotificationsApplication;
+  readonly notifications: InteractiveNotificationsApplication;
   readonly outboxWorker: OutboxWorker;
   readonly oauth?: OAuthProvider | undefined;
   readonly mcp?: McpOptions | undefined;
@@ -165,16 +168,20 @@ export async function buildApplicationModule(
         ),
       );
     }
-    const notifications = createNotifications({
+    const notificationStores = {
       notificationRepository: new KyselyNotificationRepositoryAdapter(
         notificationDb,
       ),
       preferenceRepository: new KyselyNotificationPreferenceRepositoryAdapter(
         notificationDb,
       ),
+    };
+    const notifications = createInteractiveNotifications(notificationStores);
+    const asynchronousNotifications = createAsynchronousNotifications({
+      ...notificationStores,
       recipientDirectory: new IamNotificationRecipientDirectoryAdapter(
-        iamModule.recipientReads,
-        iamModule.deliveryEligibility,
+        new KyselyAccountRecipientReader(iamDb),
+        new KyselyDeliveryEligibilityReader(iamDb),
       ),
       deliveries,
     });
@@ -185,7 +192,7 @@ export async function buildApplicationModule(
           (await iamModule.configuration.readPublished()).values.audit
             .retentionDays,
       }),
-      notifications.integrationEventHandler,
+      asynchronousNotifications.integrationEventHandler,
     ]);
     const auditQueries = createAuditQueries({
       repository: auditRepository,
@@ -199,14 +206,18 @@ export async function buildApplicationModule(
       new KyselyOutboxRepositoryAdapter(messagingDb),
       router,
     );
+    const stopping = new AbortController();
     const stopOutbox = startBackgroundPolling(
-      () => outboxWorker.drain(),
-      (error) => {
-        console.error("Outbox polling failed", error);
+      () => outboxWorker.drain(50, stopping.signal),
+      () => {
+        console.error("Outbox polling failed");
       },
     );
     const stopNotifications = startBackgroundPolling(
-      () => notifications.deliverPending.execute(),
+      () =>
+        asynchronousNotifications.deliverPending.execute({
+          signal: stopping.signal,
+        }),
       () => {
         console.error("Notification delivery polling failed");
       },
@@ -241,6 +252,7 @@ export async function buildApplicationModule(
       webOrigin,
 
       async dispose() {
+        stopping.abort();
         const stopped = await Promise.allSettled([
           stopOutbox(),
           stopNotifications(),

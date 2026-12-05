@@ -53,6 +53,25 @@ describe("OutboxWorker", () => {
     );
     expect(repository.finalize.mock.calls[0]?.[0].message.attempts).toBe(1);
   });
+  it("settles an admitted claim after stop without acquiring another", async () => {
+    const stopping = new AbortController();
+    const current = claim();
+    const repository = {
+      recoverStale: vi.fn(),
+      claim: vi.fn(async () => {
+        stopping.abort();
+        return current;
+      }),
+      finalize: vi.fn().mockResolvedValue(true),
+    };
+    const dispatch = vi.fn();
+    const worker = new OutboxWorker(repository, { dispatch });
+    expect(await worker.drain(50, stopping.signal)).toBe(1);
+    expect(repository.claim).toHaveBeenCalledOnce();
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(repository.finalize).toHaveBeenCalledExactlyOnceWith(current);
+  });
+
   it("dead-letters a tenth failed attempt and reports ownership loss without overwriting", async () => {
     const current = claim(10),
       logger = { error: vi.fn() };
@@ -65,13 +84,21 @@ describe("OutboxWorker", () => {
       repository,
       {
         dispatch: async () => {
-          throw new Error("unavailable");
+          throw new Error("secret-sentinel synthetic@example.test");
         },
       },
       logger,
     ).drain();
     expect(current.message.status).toBe("dead_letter");
     expect(current.message.attempts).toBe(10);
+    expect(current.message.lastError).toBe("dispatch_failed");
+    expect(logger.error).toHaveBeenCalledWith(
+      { eventId: "event", code: "dispatch_failed" },
+      "Outbox dispatch failed",
+    );
+    expect(JSON.stringify(logger.error.mock.calls)).not.toContain(
+      "secret-sentinel",
+    );
     expect(logger.error).toHaveBeenCalledWith(
       { eventId: "event" },
       "Outbox claim expired or replaced",

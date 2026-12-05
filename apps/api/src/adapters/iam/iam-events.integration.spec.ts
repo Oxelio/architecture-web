@@ -8,6 +8,7 @@ import {
   createAuditRetention,
 } from "@architecture/audit/application";
 import { KyselyAuditRepositoryAdapter } from "@architecture/audit-persistence-kysely";
+import { Sha256AuditPseudonymizerAdapter } from "@architecture/audit-sha256";
 import {
   createDelegatedApprovalFact,
   createDelegatedClientChangeFact,
@@ -23,7 +24,9 @@ import {
 } from "@architecture/iam/domain";
 import {
   KyselyAccountDeletionAdapter,
+  KyselyAccountRecipientReader,
   KyselyDelegatedAuthorizationAdapter,
+  KyselyDeliveryEligibilityReader,
   KyselyIamUnitOfWorkAdapter,
   KyselySecurityConfigurationAdapter,
   KyselyUserAdapter,
@@ -67,7 +70,6 @@ import {
   vi,
 } from "vitest";
 
-import { Sha256AuditPseudonymizerAdapter } from "#adapters/audit/sha256-audit-pseudonymizer.adapter";
 import { IamNotificationRecipientDirectoryAdapter } from "#adapters/notifications/iam-notification-recipient-directory.adapter";
 import { getAllMigrations } from "#app/scripts/migrations.provider";
 import type { AppDatabase } from "#composition-root/database.module";
@@ -389,8 +391,8 @@ describe.skipIf(!databaseUrl || !redisUrl)(
 
     function recipientDirectory() {
       return new IamNotificationRecipientDirectoryAdapter(
-        new KyselyUserAdapter(db as never),
-        accountDeletionStore(),
+        new KyselyAccountRecipientReader(db as never),
+        new KyselyDeliveryEligibilityReader(db as never),
       );
     }
 
@@ -832,7 +834,7 @@ describe.skipIf(!databaseUrl || !redisUrl)(
         );
         if (failure === "downstream failure") {
           vi.spyOn(audit, "handle").mockRejectedValueOnce(
-            new Error("temporary Audit failure"),
+            new Error("secret-sentinel synthetic@example.test"),
           );
         } else {
           vi.spyOn(outbox, "finalize").mockResolvedValueOnce(false);
@@ -845,13 +847,15 @@ describe.skipIf(!databaseUrl || !redisUrl)(
         await writer.append([fact]);
         expect(await worker.drain(1)).toBe(1);
         expect(
-          (
-            await db
-              .selectFrom("messaging_outbox")
-              .selectAll()
-              .executeTakeFirstOrThrow()
-          ).status,
-        ).toBe(failure === "downstream failure" ? "failed" : "processing");
+          await db
+            .selectFrom("messaging_outbox")
+            .select(["status", "last_error"])
+            .executeTakeFirstOrThrow(),
+        ).toEqual(
+          failure === "downstream failure"
+            ? { status: "failed", last_error: "dispatch_failed" }
+            : { status: "processing", last_error: null },
+        );
         const email = await claimDeliveryWithEligibleRecipient();
         if (!email) {
           throw new Error("Missing email");
@@ -2156,7 +2160,9 @@ describe.skipIf(!databaseUrl || !redisUrl)(
         userId,
       );
       expect(
-        await accountDeletion.readAffectedUserDeliveryEligibility(userId),
+        await new KyselyDeliveryEligibilityReader(
+          db as never,
+        ).readAffectedUserDeliveryEligibility(userId),
       ).toBe("erased");
       await router.dispatch(
         createIamSecurityEvent({

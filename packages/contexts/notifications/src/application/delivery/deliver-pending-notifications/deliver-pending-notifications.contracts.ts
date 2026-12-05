@@ -6,6 +6,7 @@ export const DeliverPendingNotificationsErrors = {
 
 export interface DeliverPendingNotificationsInput {
   readonly limit?: number;
+  readonly signal?: AbortSignal;
 }
 
 export type DeliverPendingNotificationsError = ValueOf<
