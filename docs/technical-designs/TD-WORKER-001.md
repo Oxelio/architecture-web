@@ -216,9 +216,21 @@ Separate preparation credentials from runtime credentials.
 
 Both apps depend on successful schema/bootstrap preparation, not on each
 other. Remove normal API startup writes for IAM bootstrap; update tracked
-local and test startup paths to run preparation explicitly. The Worker
-checks schema compatibility, readable valid published policy, required
-database access and provider configuration before starting consumption.
+local and test startup paths to run preparation explicitly. Both runtimes check schema compatibility, a readable valid published policy
+and effective runtime privileges before serving requests or starting consumers.
+The Worker additionally validates provider configuration before consumption.
+
+Use the coordinated migration inventory as the single source of expected
+migration identities. Move the inventory out of API-private code when both
+runtime checks require it; reuse a focused public internal technical module.
+The preparation operation runs the Migrator with the owner identity. Runtime
+checks only read migration metadata and compare the complete applied inventory
+to the release inventory, rejecting missing or unexpected entries; they must
+not instantiate migration machinery that can create metadata or acquire
+migration-write privileges. No new version table or duplicated list is needed.
+Check required schema objects and effective grants as well: migration identity
+alone does not prove absence of manual schema drift. Neither runtime repairs
+the schema or depends on the other runtime for this check.
 A failed prerequisite is an explicit startup failure; no default policy
 substitution or partial consumer start. Do not require providers to be
 currently reachable to boot if their validated configuration is present;
@@ -237,11 +249,22 @@ Do not start old pollers under a compatibility flag.
 Define explicit runtime configuration. The Worker receives its own database
 credentials, SMTP host/port/auth/from and optional enabled webhook settings.
 Preserve the current channel configuration at cutover: email is currently
-always composed, Slack and SMS are conditional. Optional disabled channels
-remain intentionally absent; configured but invalid/missing required settings
-fail startup. The same validated set feeds both intake and delivery; do not
-drop a channel silently before committing an irreversible selection.
-Transient provider failure does not alter selection.
+always composed, Slack and SMS are conditional. Require an explicit enabled
+channel inventory including email. Each enabled channel must have exactly
+one valid adapter and complete configuration; missing or invalid settings
+fail startup instead of silently disabling a channel. Reject duplicates and
+inconsistent configuration. The same validated set feeds intake and delivery.
+
+Deployment coordination owns equivalence of the intended channel set and
+provider configuration across replicas of the same release. Compare the old
+API's effective selection to the proposed Worker deployment before cutover.
+Require all replicas to receive the same coordinated configuration; validate
+equivalence without logging URLs, credentials or secret digests. A local
+startup check cannot establish another process's configuration. Enforce
+equivalence at deployment configuration, not through a new distributed
+registry. Preserve existing behavior for already queued deliveries when an
+optional channel was intentionally disabled; never reselect consumed facts.
+A transient provider failure never alters selection.
 
 The API retains its direct mail settings and user-facing URLs; Worker does
 not need those URLs, Redis, MFA encryption key, OAuth keys or MCP settings.
@@ -272,9 +295,9 @@ eligibility budget. Validate real PostgreSQL grants with the actual restricted
 login, including denial of unauthorized reads/writes. Column-level grants
 may require narrowly projected selects instead of `selectAll`; refine the
 adapter where needed without moving business rules into SQL policy.
-A query-by-query privilege inventory, including migration role and schema
-ownership on fresh and existing volumes, is a required design-closure input
-before Readiness. Do not assume the current Compose bootstrap superuser
+The capability and query-derived column boundaries below are the
+design-closure inventory; executable grants and positive/negative database
+evidence remain implementation and validation responsibilities. Do not assume the current Compose bootstrap superuser
 provides adequate isolation.
 
 ### Query-derived Worker grant specification
@@ -303,8 +326,8 @@ reads all columns; it does not mean unrestricted access to the schema.
 | audit_events | All | Current append columns | actor_id, subject_id, metadata, correlation_id, client | Yes |
 | audit_deleted_subjects | reference, expires_at | reference, expires_at | — | Yes |
 | notification_consumptions | source_event_id (consumed_at only if needed for diagnostics) | source_event_id, consumed_at | — | — |
-| notifications | Columns used by send snapshot and diagnostics | Current intake columns | — | — |
-| notification_deliveries | Current claim, eligibility and send-snapshot columns | Current intake columns | status, suppression_reason, attempts, available_at, claimed_at, claim_token, sent_at, last_error, destination, unresolved_eligibility_checks, processing_phase, last_provider_outcome | — |
+| notifications | id, recipient_id, source_event_id, type, severity, title, message, action, created_at, read_at, archived_at | Same columns (current intake) | — | — |
+| notification_deliveries | id, notification_id, channel, destination, audience, suppression_reason, status, attempts, available_at, claimed_at, claim_token, sent_at, unresolved_eligibility_checks, processing_phase, last_provider_outcome; last_error only if needed for minimized aggregate diagnostics | id, notification_id, channel, destination, audience, suppression_reason, status, attempts, available_at, claimed_at, claim_token, sent_at, last_error | status, suppression_reason, attempts, available_at, claimed_at, claim_token, sent_at, last_error, destination, unresolved_eligibility_checks, processing_phase, last_provider_outcome | — |
 | notification_preferences | All current columns used by find | — | — | — |
 
 The source evidence is the IAM
@@ -324,6 +347,22 @@ migration inventory and grant sequence usage only if an actual dependency
 requires it. Permit read-only access to the exact migration metadata needed
 for the startup schema check, not migration lock/write privileges.
 
+The non-mutating Worker preflight must use the actual runtime connection:
+check current role identity, ownership, effective membership, role attributes,
+CONNECT/schema USAGE and required table/column grants. Use column-aware
+privilege checks for column-scoped grants, including privileges obtained from
+table-wide grants. Check forbidden operations and effective privileges
+supplied through PUBLIC, inherited memberships and grant options; do not
+infer isolation from a role name or a failed table-wide privilege check.
+PostgreSQL row locking requires relevant UPDATE privilege as well as SELECT;
+claims and Audit privacy operations already require targeted updates.
+Reject unexpectedly privileged or incomplete runtime identities before
+starting polling. Check expected schema/object existence and the published
+policy read using that connection. Do not attempt mutating probes against
+deployment data: execute actual positive and negative operations in
+disposable PostgreSQL validation. Log only the failed prerequisite/category,
+not credentials or raw database exceptions.
+
 PostgreSQL grants alone do not enforce legal-hold predicates, email-only
 identity selection, or column values at INSERT. These are existing application
 and persistence guarantees; do not claim row-level or compromise-proof
@@ -334,19 +373,39 @@ restrictive SQL interfaces would be a separate structural decision if needed.
 Use existing database owner credentials for the one-shot preparation operation
 on existing volumes; do not transfer ownership or reset migration history
 unnecessarily. For a fresh deployment the preparation/administration identity
-owns schema setup. Provision a separate non-owner API login as well: grant
-existing API runtime operations needed by IAM, OAuth, Messaging producer,
-manual Audit operations and interactive Notifications, not DDL or role
-administration. API privilege closure is not a new bounded-context model;
-verify all existing API/OAuth/MCP paths against that login. Existing owner
+owns schema setup. Provision a separate non-owner API login as well,
+limited to these capabilities:
+
+| Resource | API runtime access |
+| --- | --- |
+| IAM-owned account, authentication, security configuration, deletion/export and delegated authorization tables | Existing interactive and protocol persistence operations only, including OAuth maintenance |
+| IAM erasure evidence | Existing append/read semantics, no new update or delete capability |
+| messaging_outbox | Transactional producer INSERT and conflict-target read privileges required by its SQL; no consumer updates or deletes |
+| audit_events | Existing query/export SELECT; DELETE for existing manual retention purge |
+| audit_deleted_subjects | DELETE and predicate reads required by the existing manual purge |
+| notifications | Existing inbox SELECT and acknowledgement UPDATE (read_at; archive only if a current authorized operation requires it) |
+| notification_preferences | Existing preference SELECT/INSERT/UPDATE |
+| notification_consumptions / notification_deliveries | No consumer privilege; no access unless a current approved API operation demonstrably needs a specific read |
+| Migration metadata | Read-only compatibility check |
+| Schema and role administration | None |
+
+Use an explicit allowlist of existing IAM tables and actual persistence
+operations, not schema-wide or future-table DML grants. IAM remains the
+owner of those operations; this table does not grant new product actions.
+The API has no Worker role membership or owner credentials. Its preflight
+verifies the correct non-owner identity, required access and forbidden
+administrative/consumer capabilities. Verify all existing API/OAuth/MCP paths
+under that login, including direct Audit acceptance through Outbox append and
+manual purge across both Audit tables. Exact SQL grants for existing IAM
+operations are local persistence inventory work under this boundary, not a
+new authorization policy. Existing owner
 credentials must not remain in either runtime environment. Run preparation
 with exclusive deployment coordination, no concurrent migration/down/reset;
 fail closed on any role, migration, bootstrap or grant verification error.
 Explicitly reconcile grants on each coordinated preparation, including new
 tables/columns; do not grant all future tables to Worker by default.
 
-Before implementation readiness, review this grant inventory; during
-implementation prove each permitted query and forbidden operation using the
+During implementation and validation prove each permitted query and forbidden operation using the
 actual restricted roles, fresh and populated disposable databases, and
 effective privilege checks. No executable grant matrix or database test is
 claimed here. Exact SQL quoting and grant statements are local implementation
@@ -374,12 +433,18 @@ Do not interrupt an admitted send and pretend it never happened. If the
 deadline forces process termination, recover the abandoned claim using its
 existing lease and budget. A run must not continue claiming a full batch
 after shutdown has been requested; use a process-local stop signal at claim
-boundaries if necessary, not a new job framework. Use a proposed 60-second graceful drain budget from receipt of the first
-termination signal and a 75-second container stop grace period, leaving time
-for process/resource cleanup. Stop all three schedulers synchronously before
-awaiting active work. Make repeated signals idempotent; if the deadline
-expires, terminate non-successfully and let the database reclaim outstanding
-claims. Do not finalize a claim as unsent merely because shutdown timed out.
+boundaries, not a new job framework. Use a 60-second total graceful
+shutdown budget from receipt of the first termination signal and a 75-second
+container stop grace period. The budget includes drain and resource cleanup;
+retain a process-liveness watchdog until cleanup finishes. Stop all three
+processing schedulers and diagnostic scheduling synchronously before awaiting
+active work. Check stop again after in-flight recovery/claim operations; an
+already acquired claim remains active under its current settlement rules.
+Prevent further diagnostic pool acquisition and close resources after active
+work and diagnostics finish. Make repeated signals idempotent; if the
+deadline expires, terminate non-successfully and let the database reclaim
+outstanding claims. Test shutdown even when a provider or connection closure
+does not resolve; the hard deadline does not cancel external side effects. Do not finalize a claim as unsent merely because shutdown timed out.
 The existing 50-item maximum stays an upper bound per normal poll; add a
 cooperative stop check before each next claim in the two application loops
 without leaking Node process or timer concerns into domain code. A claim
@@ -399,10 +464,15 @@ operation and an active claim at shutdown with controlled providers.
 Start with one Worker replica. Do not assume a scaling SLA or global strict
 ordering. Establish a total PostgreSQL connection budget for API, Worker and
 preparation, with independent pools. Ensure bounded pool acquisition and
-query/provider operations; no busy loops. For the initial local/demo deployment propose API pool maximum 10 (the
-current pg default), Worker maximum 4 (three loops plus one diagnostic
-connection), preparation maximum 1, with a five-second connection acquisition
-limit. Verify configured PostgreSQL max_connections, reserved connections,
+query/provider operations; no busy loops. For the initial local/demo
+deployment use API pool maximum 10 (the current pg default), Worker maximum
+4 (three loops plus one diagnostic connection), preparation maximum 1.
+Set the five-second connection acquisition limit for the Worker; preserve
+the API's existing acquisition and statement/transaction timeout behavior.
+Preparation uses its own connection settings without Worker statement/lock
+limits. Do not hold a separate database coordination connection in the
+one-connection preparation pool while awaiting a migration connection;
+serialize the one-shot operation through the deployment coordinator. Verify configured PostgreSQL max_connections, reserved connections,
 operator capacity and actual replica count before activation; one API and
 one Worker require at most 14 runtime connections, and one additional
 preparation connection if it is run separately for verification. A two-Worker
@@ -425,16 +495,33 @@ where sufficient; document operator checks and recovery, without adding a
 monitoring platform as a prerequisite.
 
 For the initial deployment emit a structured heartbeat every 30 seconds
-from the process and per-loop last-success time, active state and consecutive
-failures. Sample queue progress at most every 30 seconds with aggregate
-counts by state and oldest due/pending age; exclude future retry availability
-from actionable backlog. Report terminal counts, not payloads. Treat missing
-heartbeat for 90 seconds, no successful Outbox/Notifications iteration for
-five minutes while due work exists, or no successful Audit purge for two hours
-as initial operator warning thresholds, not product SLAs. Distinguish an idle
-healthy loop from blocked processing and a provider outage. Diagnostics must
-not block the processing loops. Provide a supervised local check based on
-process state and these events; no public HTTP endpoint.
+with per-loop last completed iteration, active state and consecutive
+unexpected poll failures. A completed iteration is not proof of successful
+work: OutboxWorker catches dispatch errors and counts failed attempts as
+processed; Notifications can likewise return a successful application
+result after recording failures. Observe actual settlements separately.
+
+Sample non-overlapping aggregate queue diagnostics at most every 30 seconds:
+counts of due pending/failed work, future retry work, processing and expired
+claims, terminal successes/withholdings and dead letters; include oldest
+outstanding work age (from occurrence/creation time, not reset by retry
+backoff) and oldest actionable age. Count failed attempts and unresolved
+eligibility separately from successful publication, send or authorized
+terminal withholding. Do not count dead-letter growth or retry scheduling
+as successful delivery. Never select payloads or destinations merely to
+compute diagnostics. A due row may disappear between samples; evaluate
+trends and aged work rather than a single count delta.
+
+Warn on missing heartbeat for 90 seconds, no completed processing iteration
+for five minutes while due work exists, or no successful Audit purge for two
+hours. Also warn when outstanding actionable or repeatedly retried work
+remains older than five minutes without successful resolution, and report
+expired claims or increases in dead letters. These are initial operational
+indicators, not SLAs or automatic authorization/cancellation rules.
+Distinguish idle healthy loops from blocked work, repeated failures and
+provider outages. Diagnostics must not block processing; use the bounded
+diagnostic connection and release it before shutdown. Provide a supervised
+local check based on process state and these events; no public HTTP endpoint.
 
 The current OutboxWorker logs the raw exception and OutboxMessageEntity
 persists String(error) in last_error. The new runtime must not carry this
@@ -512,10 +599,11 @@ Mailpit; no real recipient is required.
 | IAM administrator removal, erasure, lookup failure | Current authority, correct withholding/retry, other recipients unaffected |
 | Partial consumer failure, provider timeout and acknowledgement race | Existing atomic selection and idempotency; minimized unknown outcome |
 | Periodic and manual purge | Legal holds and late-fact protection; manual route remains usable |
-| Invalid configuration and bootstrap/permission failure | Fail before consumption; no silent empty provider selection |
-| Restricted Worker role | Required operations succeed; IAM writes, secret reads, acknowledgement writes and DDL fail |
-| SIGTERM and forced termination | No new claims after shutdown, bounded drain and normal abandoned-claim recovery |
+| Invalid configuration and bootstrap/permission failure | Fail before consumption/serving; reject missing/extra migration, wrong role, inherited overgrant, missing column privilege, incomplete enabled channel and replica configuration mismatch; no mutating startup probes |
+| Restricted runtime roles | Required operations succeed under actual logins; Worker IAM writes, secret reads, acknowledgement writes and DDL fail; API consumer updates, DDL and owner membership denied |
+| SIGTERM and forced termination | No new claims/diagnostic acquisition after shutdown, bounded drain and cleanup even with a hanging provider/connection, normal abandoned-claim recovery |
 | Coordinated cutover/rollback | Old pollers removed; existing data preserved; safe recovery procedure rehearsed |
+| Progress diagnostics | Idle loop healthy; caught handler/provider failures, repeatedly retried aged work, stale claims and diagnostic failure distinguishable from successful settlement; synthetic sensitive values absent |
 | Build and Compose | Worker image runs independently as non-root; no API-private imports or unnecessary credentials |
 | API/OAuth/MCP regression | Existing public contracts, revocation/admission, OAuth retention and relevant approved behavior preserved |
 
@@ -559,10 +647,17 @@ Residual evidence requirements:
 - Cutover channel equivalence, preservation of pending state and rollback
   compatibility for the actual migration/grant diff.
 
-Independent design review must assess the privilege boundary, diagnostic
-minimization and proposed budgets before Task Planning. If a necessary
-structural or functional choice is outside the accepted scope, return it to
-its owner. This document does not establish a formal Readiness result.
+The [design-review findings](https://github.com/Oxelio/nolia-platform/pull/261#issuecomment-7428789507)
+on candidate 47084877 were returned to Software Architect and addressed in
+this design: effective-role preflight, coordinated channel inventory,
+settlement-based progress diagnostics, migration inventory ownership,
+bounded shutdown, API timeout preservation and API privilege boundary.
+The review is a distinct semantic perspective with refreshed context;
+the same AI authored and reviewed the design. Candidate-specific review
+disposition belongs to the PR, not this Technical Design.
+If a necessary structural or functional choice is outside the accepted
+scope, return it to its owner. This document does not establish a formal
+Readiness result.
 
 ## 13. Task-planning inputs
 
