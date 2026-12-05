@@ -6,9 +6,9 @@
 **Domain:** IAM / Notifications
 
 > Subsequent applicability: [ADR-0014](0014-modular-backend-runtime-composition.md)
-> supersedes the API-local adapter placement for the accepted Worker target.
-> IAM authority and recipient-query semantics remain accepted. The placement
-> change becomes effective only when Work #255 is implemented.
+> supersedes the original API-local adapter placement. The source change for
+> Work #255 places the adapter in the Worker and preserves IAM authority and
+> recipient-query semantics.
 
 ## Context
 

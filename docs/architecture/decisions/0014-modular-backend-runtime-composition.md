@@ -2,7 +2,7 @@
 
 **Status:** Accepted
 
-**Content status:** Accepted Target (not effective Current Truth)
+**Content status:** Canonical
 
 **Document type:** Architecture Decision Record
 
@@ -12,7 +12,7 @@
 
 [Work #255](https://github.com/Oxelio/nolia-platform/issues/255) evaluates
 the separation of durable background processing from inbound execution.
-The API currently composes the business capabilities, durable Outbox and
+The baseline API composed the business capabilities, durable Outbox and
 periodic consumers in one process. The
 [architecture overview](../overview.md) owns the effective architecture.
 [ADR-0005](0005-domain-events-messaging.md) establishes the transactional
@@ -129,7 +129,7 @@ establish complete data isolation.
 This decision generalizes API-only manual composition in ADR-0003
 ([register](README.md)) and supersedes only the API-local placement of the
 Notifications recipient bridge in
-[ADR-0011](0011-iam-recipient-directory-queries.md) for the accepted target.
+[ADR-0011](0011-iam-recipient-directory-queries.md) for the independent Worker composition.
 Its IAM ownership, public query semantics, and retired direct-storage bridge
 remain unchanged. [ADR-0010](0010-iam-erasure-evidence.md) remains applicable.
 The grouped package topology of
@@ -149,9 +149,8 @@ The scoped implementation target is detailed by
 [Account Data](../../specifications/SF-ACCOUNT-DATA-001.md) behavior remains
 owned by those specifications.
 
-Synchronize the [architecture overview](../overview.md),
-[dependency rules](../dependency-rules.md), [packages](../packages.md) and
-affected operational documentation only when the target becomes effective.
-Historical designs retain their scoped rationale; clarify their subsequent
-applicability rather than rewrite past validation evidence. No runtime change
-or deployment activation is established by this ADR.
+The source implementation is documented in the [architecture overview](../overview.md),
+[dependency rules](../dependency-rules.md) and [packages](../packages.md). Use
+[backend operations](../../development/backend-runtime-operations.md) for
+coordinated preparation and activation. Deployment status requires evidence
+from the target environment.

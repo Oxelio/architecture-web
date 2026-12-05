@@ -46,7 +46,11 @@ import {
 } from "@architecture/iam-persistence-kysely";
 import { RedisSessionAdapter } from "@architecture/iam-session-redis";
 import { KyselyOutboxWriterAdapter } from "@architecture/messaging-persistence-kysely";
-import { getAllMigrations } from "@architecture/postgres-runtime";
+import {
+  getAllMigrations,
+  verifyRuntimeDatabase,
+} from "@architecture/postgres-runtime";
+import { prepareDatabase } from "@architecture/postgres-runtime/preparation";
 import Fastify from "fastify";
 import { Redis } from "ioredis";
 import { Kysely, PostgresDialect, sql, type Transaction } from "kysely";
@@ -92,12 +96,17 @@ const clientResource = {
 describe.skipIf(!enabled)("IAM PostgreSQL/Redis security boundaries", () => {
   let db: Kysely<AppDatabase>,
     iamDb: Kysely<IamDatabase>,
+    apiDb: Kysely<AppDatabase>,
+    apiConnectionString: string,
     redis: Redis,
     admin: Pool;
   let module: Awaited<ReturnType<typeof buildIamModule>>;
   let connectedQueries: string[] | undefined;
-  const schema = `iam_test_${randomUUID().replaceAll("-", "")}`,
-    usersCreated: string[] = [];
+  const suffix = randomUUID().replaceAll("-", "");
+  const testDatabase = `iam_refactor_test_security_${suffix}`;
+  const apiLogin = { user: `api_${suffix}`, password: randomUUID() };
+  const workerLogin = { user: `worker_${suffix}`, password: randomUUID() };
+  const usersCreated: string[] = [];
   const tokens = new NodeSecurityTokensAdapter(),
     hasher = new Argon2PasswordHasherAdapter();
   const outbox = (trx: Kysely<IamDatabase>) =>
@@ -285,8 +294,26 @@ describe.skipIf(!enabled)("IAM PostgreSQL/Redis security boundaries", () => {
       );
     }
     admin = new Pool({ connectionString: databaseUrl });
-    await admin.query(`create schema "${schema}"`);
+    const createDatabase = new Kysely<AppDatabase>({
+      dialect: new PostgresDialect({ pool: admin }),
+    });
+    await sql`create database ${sql.id(testDatabase)}`.execute(createDatabase);
+    const url = new URL(databaseUrl);
+    url.pathname = "/" + testDatabase;
     db = new Kysely<AppDatabase>({
+      dialect: new PostgresDialect({
+        pool: new Pool({
+          connectionString: url.href,
+          options: "-c search_path=public",
+        }),
+      }),
+    });
+    iamDb = db.$pickTables<keyof IamDatabase>();
+    await prepareDatabase(db, { api: apiLogin, worker: workerLogin });
+    url.username = apiLogin.user;
+    url.password = apiLogin.password;
+    apiConnectionString = url.href;
+    apiDb = new Kysely<AppDatabase>({
       log(event) {
         if (event.level === "query") {
           connectedQueries?.push(event.query.sql);
@@ -294,25 +321,16 @@ describe.skipIf(!enabled)("IAM PostgreSQL/Redis security boundaries", () => {
       },
       dialect: new PostgresDialect({
         pool: new Pool({
-          connectionString: databaseUrl,
-          options: `-c search_path=${schema}`,
+          connectionString: apiConnectionString,
+          options: "-c search_path=public",
         }),
       }),
     });
-    iamDb = db as unknown as Kysely<IamDatabase>;
-    const migrated = await new Migrator({
-      db,
-      migrationTableSchema: schema,
-      provider: { getMigrations: async () => getAllMigrations() },
-    }).migrateToLatest();
-    if (migrated.error) {
-      throw migrated.error;
-    }
-    await initializeIamConfiguration(iamDb);
+    await verifyRuntimeDatabase(apiDb, "api", apiLogin.user);
     redis = new Redis(redisUrl, { maxRetriesPerRequest: 1 });
     await redis.ping();
     module = await buildIamModule(
-      db,
+      apiDb,
       redis,
       new NodemailerEmailSenderAdapter(
         "localhost",
@@ -322,10 +340,12 @@ describe.skipIf(!enabled)("IAM PostgreSQL/Redis security boundaries", () => {
         "test@example.test",
         "http://localhost/verify",
       ),
-      outbox(iamDb),
-      createAuditAccountExporter(new KyselyAuditRepositoryAdapter(db as never)),
+      outbox(apiDb.$pickTables<keyof IamDatabase>()),
+      createAuditAccountExporter(
+        new KyselyAuditRepositoryAdapter(apiDb as never),
+      ),
       new AcceptAuditEntryUseCase(
-        outbox(iamDb),
+        outbox(apiDb.$pickTables<keyof IamDatabase>()),
         new Sha256AuditPseudonymizerAdapter(),
       ),
       {
@@ -356,12 +376,22 @@ describe.skipIf(!enabled)("IAM PostgreSQL/Redis security boundaries", () => {
       }
       await redis.quit();
     }
-    if (db) {
-      await db.destroy();
-    }
+    await apiDb?.destroy();
+    await db?.destroy();
     if (admin) {
-      await admin.query(`drop schema "${schema}" cascade`);
-      await admin.end();
+      try {
+        const owner = new Kysely<AppDatabase>({
+          dialect: new PostgresDialect({ pool: admin }),
+        });
+        await sql`drop database if exists ${sql.id(testDatabase)}`.execute(
+          owner,
+        );
+        await sql`drop role if exists ${sql.id(workerLogin.user)}, ${sql.id(apiLogin.user)}`.execute(
+          owner,
+        );
+      } finally {
+        await admin.end();
+      }
     }
   }, 30000);
   async function seedIdentifier(id: string) {
@@ -1442,8 +1472,8 @@ describe.skipIf(!enabled)("IAM PostgreSQL/Redis security boundaries", () => {
     const alternateDb = new Kysely<AppDatabase>({
       dialect: new PostgresDialect({
         pool: new Pool({
-          connectionString: databaseUrl,
-          options: `-c search_path=${schema}`,
+          connectionString: apiConnectionString,
+          options: "-c search_path=public",
         }),
       }),
     });
